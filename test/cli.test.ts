@@ -454,6 +454,37 @@ describe("machine-readable CLI output", () => {
     },
   );
 
+  test("ps truncates long command lines by default and shows full command lines with --full and --cmdline", async () => {
+    const { root, bin, config } = fixture();
+    try {
+      const longCmd = "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + "A".repeat(80) + "_UNIQUE_TAIL_MARKER";
+      const out = [
+        "__FLEET_PS__chain| 999",
+        "__FLEET_PS__ps",
+        "  4242     1  1.5  4096    05:00 alice    powershell",
+        "__FLEET_PS__args",
+        `  4242 ${longCmd}`,
+        "__FLEET_PS__end",
+      ].join("\n");
+      executable(join(bin, "ssh"), `#!/bin/sh\ncat >/dev/null\nprintf '%s\n' '${out}'\n`);
+
+      const def = await runCli(["ps", "local", "powershell"], config, bin);
+      expect(def.code, def.stderr).toBe(0);
+      expect(def.stdout).toContain(longCmd.slice(0, 90));
+      expect(def.stdout).not.toContain("_UNIQUE_TAIL_MARKER");
+
+      for (const flag of ["--full", "--cmdline"]) {
+        const full = await runCli(["ps", "local", "powershell", flag], config, bin);
+        expect(full.code, full.stderr).toBe(0);
+        expect(full.stdout).toContain(longCmd);
+      }
+
+      const psHelp = helpText(["help", "ps"], false)!;
+      expect(psHelp).toContain("--full");
+      expect(psHelp).toContain("--cmdline");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   test("run with a local script path points at exec --script", async () => {
     const { root, config } = fixture();
     try {
