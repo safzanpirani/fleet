@@ -1610,11 +1610,12 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
     }
 
     case "ps": {
-      const { flags, rest: pos } = parseFlags(rest, ["--json"], ["--sort", "-n"]);
-      if (pos.length < 1 || pos.length > 2) die("usage: fleet ps <sel> [FILTER] [--sort cpu|mem] [-n N] [--json]");
+      const { flags, rest: pos } = parseFlags(rest, ["--json", "--full", "--cmdline"], ["--sort", "-n"]);
+      if (pos.length < 1 || pos.length > 2) die("usage: fleet ps <sel> [FILTER] [--sort cpu|mem] [-n N] [--full] [--json]");
       const [sel, filter] = pos as [string, string | undefined];
       const sort = flags["--sort"] as "cpu" | "mem" | undefined;
       const n = flags["-n"] === undefined ? (filter ? undefined : 20) : Number(flags["-n"]);
+      const full = flags["--full"] === true || flags["--cmdline"] === true;
       const lists = await processList(cfg, await routeSelector(cfg, sel), { filter, sort, limit: n });
       if (flags["--json"] === true) { console.log(JSON.stringify(lists, null, 2)); return lists.some((l) => !l.ok) ? 1 : 0; }
       for (const l of lists) {
@@ -1625,7 +1626,8 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
           const mem = r.mem_mb >= 1024 ? `${(r.mem_mb / 1024).toFixed(1)}g` : `${Math.round(r.mem_mb)}m`;
           const tags = [r.job ? A.c(`job:${r.job}`) : "", r.protected ? A.y("protected") : "",
             r.session === 0 ? A.d("session 0") : ""].filter(Boolean).join(" ");
-          console.log(`  ${String(r.pid).padStart(7)} ${A.b(r.name.slice(0, 22).padEnd(22))} ${heat(r.cpu ?? 0, cpu + "%")} ${mem.padStart(6)} ${A.d(ageText(r.age_s).padStart(5))} ${A.d((r.user ?? "").slice(0, 10).padEnd(10))} ${tags ? tags + " " : ""}${A.d(r.cmd.slice(0, 90))}`);
+          const cmd = full ? r.cmd : r.cmd.slice(0, 90);
+          console.log(`  ${String(r.pid).padStart(7)} ${A.b(r.name.slice(0, 22).padEnd(22))} ${heat(r.cpu ?? 0, cpu + "%")} ${mem.padStart(6)} ${A.d(ageText(r.age_s).padStart(5))} ${A.d((r.user ?? "").slice(0, 10).padEnd(10))} ${tags ? tags + " " : ""}${A.d(cmd)}`);
         }
       }
       return lists.some((l) => !l.ok) ? 1 : 0;
