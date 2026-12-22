@@ -463,7 +463,8 @@ async function execOnce(
   const timeoutReason = `fleet: ${startupOnly ? "Windows SSH command startup" : "command"} timed out after ${Math.round(budgetMs / 1000)}s`;
   const winBin = windows && resolved !== "bash"
     ? await resolveWinBin(host, deadline - performance.now(), opts.fresh) : "powershell";
-  if (performance.now() >= deadline)
+  // A timer can fire a fraction of a millisecond early. Too little time to run anything is none.
+  if (deadline - performance.now() < 1)
     return { host: host.name, ok: false, code: 124, stdout: "", timedOut: true, notStarted: true, stderr: timeoutReason };
   const marker = doneMarker();
   const reportShell: Shell = resolved === "powershell" ? "powershell" : "bash";
