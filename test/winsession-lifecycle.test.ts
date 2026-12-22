@@ -96,6 +96,56 @@ await child.exited;`;
   }
 });
 
+test.skipIf(process.platform === "win32")("broker drops a disconnected request before dispatch, but never replays after dispatch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fleet-abandon-"));
+  const code = `
+import { runWinSessionBroker } from ${JSON.stringify(modulePath)};
+const path = ${JSON.stringify(join(root, "broker.sock"))};
+const start = Promise.withResolvers();
+const dispatched = Promise.withResolvers();
+const finish = Promise.withResolvers();
+const calls = [];
+await runWinSessionBroker(${JSON.stringify(host)}, { socket: path, startSession: () => start.promise });
+const connect = async (program) => {
+  const closed = Promise.withResolvers();
+  let body = '';
+  const sock = await Bun.connect({ unix: path, socket: {
+    open(s) { s.write(JSON.stringify({ program, timeoutMs: 0 }) + '\\n'); },
+    data(_s, bytes) { body += new TextDecoder().decode(bytes); },
+    close() { closed.resolve(body); }, error(_s, err) { closed.reject(err); },
+  } });
+  return { sock, done: closed.promise };
+};
+const abandoned = await connect('abandoned');
+const probe = await connect('probe');
+if (!JSON.parse(await probe.done).busy) throw new Error('request was not held in startup');
+abandoned.sock.terminate();
+await abandoned.done;
+const barrier = await connect('close-barrier');
+if (!JSON.parse(await barrier.done).busy) throw new Error('startup unexpectedly finished');
+start.resolve({ dead: false, kill() {}, async run(program) {
+  calls.push(program);
+  if (program === 'sent') { dispatched.resolve(); await finish.promise; }
+  return { code: 0, stdout: program, stderr: '' };
+} });
+const sent = await connect('sent');
+await dispatched.promise;
+sent.sock.terminate();
+await sent.done;
+finish.resolve();
+const next = await connect('next');
+console.log(JSON.stringify({ calls, next: JSON.parse(await next.done) }));
+process.kill(process.pid, 'SIGTERM');`;
+  const proc = Bun.spawn([process.execPath, "-e", code], { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 3000, killSignal: "SIGKILL" });
+  try {
+    const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    expect(JSON.parse(stdout)).toEqual({ calls: ["sent", "next"], next: { code: 0, stdout: "next", stderr: "" } });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test.skipIf(process.platform !== "win32")("a Windows call keeps native output in order and late descendants out", async () => {
   const proc = Bun.spawn(["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand",
     Buffer.from(sessionLoopScript(), "utf16le").toString("base64")], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });

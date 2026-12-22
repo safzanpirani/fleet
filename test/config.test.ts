@@ -184,6 +184,17 @@ describe("validateConfig", () => {
     expect(() => validateConfig(cfg, "t")).toThrow(/routes\.mixed.*same OS/);
   });
 
+  test("a route cannot change the desktop driver when switching transports", () => {
+    const cfg = base();
+    cfg.hosts.lan = host("lan", "windows");
+    cfg.hosts.vpn = { ...host("vpn", "windows"), cuBackend: "winhand" };
+    cfg.routes = { desktop: { prefer: ["lan", "vpn"] } };
+    expect(() => validateConfig(cfg, "t")).toThrow(/routes\.desktop.*same cuBackend/);
+    cfg.hosts.vpn.cuBackend = "cua";
+    validateConfig(cfg, "t");
+    expect(resolveHosts(cfg, "vpn")[0]?.cuBackend).toBe("cua");
+  });
+
   test("switch target without a matching boot fails", () => {
     const cfg = base();
     cfg.machines = { box: { boots: { linux: { host: "vps" } }, switch: { windows: "reboot" } } };

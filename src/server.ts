@@ -3,19 +3,23 @@
  * frontends: `mcp.ts` (stdio) and `http.ts` (remote). One place defines the
  * tools; the transports differ. All tools delegate to the `core.ts` actions.
  *
- * The MCP is deliberately small: eight tools for clients without a shell. Agents
+ * The MCP is deliberately small: thirteen tools for clients without a shell. Agents
  * with a shell use the `fleet` CLI, which covers everything else. The read tools
- * are always registered; `fleet_screenshot` and `fleet_exec` are registered only
- * when `readOnly` is false — the kill-switch (`FLEET_MCP_READONLY=1`) makes them
- * vanish from `tools/list`.
+ * are always registered; `fleet_screenshot`, `fleet_exec`, `fleet_edit` and
+ * `fleet_write` are registered only when `readOnly` is false — the kill-switch
+ * (`FLEET_MCP_READONLY=1`) makes them vanish from `tools/list`.
  */
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { captureSetting, resolveHosts, type FleetConfig } from "./config.ts";
 import type { ExecResult } from "./ssh.ts";
-import { lsHosts, runExec, rebootRefusal, nestedShellNote, serviceLogs, serviceTarget, hostStatus, captureScreenshot, overlayGrid, routeSelector } from "./core.ts";
+import {
+  lsHosts, runExec, rebootRefusal, nestedShellNote, serviceLogs, serviceTarget, hostStatus, captureScreenshot, overlayGrid, routeSelector, diskRows,
+  readRemoteText, formatRead, editRemoteFile, editItems, writeRemoteText,
+} from "./core.ts";
 import { listJobs, jobLog, jobTail } from "./jobs.ts";
 import { processList } from "./procs.ts";
+import { portList } from "./ports.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -50,6 +54,12 @@ function renderExec(results: ExecResult[]): string {
     return body ? `${head}\n${body}` : head;
   }).join("\n\n");
 }
+/** One line per host for fleet_edit/fleet_write: outcome, anchor, then changed lines. */
+function renderFileWrites(results: { host: string; ok: boolean; path: string; diff: string; anchor?: string; error?: string }[], what: (i: number) => string): string {
+  return results.map((r, i) => r.ok
+    ? [`✓ ${r.host}:${r.path} · ${what(i)} · anchor ${r.anchor}`, ...r.diff.split("\n").filter(Boolean).map((l) => "  " + l)].join("\n")
+    : `✗ ${r.host}:${r.path} · ${r.error ?? "failed"}`).join("\n");
+}
 const text = (t: string, isError = false) =>
   ({ content: [{ type: "text" as const, text: t || "(no output)" }], isError });
 
@@ -57,7 +67,7 @@ function selectorHelp(cfg: FleetConfig): string {
   const hosts = Object.keys(cfg.hosts).join(", ");
   const routes = Object.keys(cfg.routes ?? {}).join(", ");
   const groups = Object.keys(cfg.groups ?? {}).map((g) => "@" + g).join(" ");
-  return `Selector: a host name, logical route, an @group, "all", or a comma-mix (e.g. "vps,@gpu"). `
+  return `Selector: a host name, logical route, an @group, "all", or a comma-mix (e.g. "web,@gpu"). `
     + `Hosts: ${hosts}. Routes: ${routes || "none"}. `
     + `Groups: @linux @windows @mac @gpu${groups ? " " + groups : ""}.`;
 }
@@ -189,8 +199,106 @@ export function buildServer(cfg: FleetConfig, opts: BuildOpts = {}): McpServer {
     return text(lines.join("\n") || `no data${host ? " for " + host : ""}`);
   });
 
+  server.registerTool("fleet_disk", {
+    title: "Volume free space",
+    description: "Every mounted volume on host(s), read live (not from the dashboard): mount, label, "
+      + "total and free GB, % used. Unreachable hosts come back under `failed` with the reason. " + sel,
+    inputSchema: z.object({
+          selector: z.string().optional().describe("Optional host selector (default: all)."),
+        }),
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ selector }) => {
+    const result = await diskRows(cfg, await routeSelector(cfg, selector ?? "all"));
+    // Same exit rule as the CLI: a named selector fails on any missing host; `all` only when nothing answered.
+    return text(JSON.stringify(result, null, 2),
+      result.failed.length > 0 && (selector !== undefined || !result.rows.length));
+  });
+
+  server.registerTool("fleet_ports", {
+    title: "List listening ports",
+    description: "Listening TCP (or UDP) ports on host(s), the same columns on every OS: port, bind "
+      + "address, pid and process name (null when the owner is hidden without root). filter is a port "
+      + "number or a process name.",
+    inputSchema: z.object({
+          selector: z.string().describe(selectorHelp(cfg)),
+          filter: z.string().optional().describe("Port number or process name."),
+          udp: z.boolean().optional().describe("List UDP instead of TCP."),
+        }),
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ selector, filter, udp }) => {
+    if (filter !== undefined && !filter.trim()) return text("filter must be a port number or a process name", true);
+    try {
+      const lists = await portList(cfg, await routeSelector(cfg, selector), { filter, udp });
+      return text(JSON.stringify(lists, null, 2), lists.some((l) => !l.ok));
+    } catch (e) { return failure(e); }
+  });
+
+  const fileArgs = {
+    host: z.string().describe("One host name (or a selector resolving to one host)."),
+    path: z.string().describe("Path on the host."),
+    sudo: z.boolean().optional().describe("Read/write as root (POSIX only)."),
+    wsl: z.boolean().optional().describe("Path is inside WSL on a Windows host."),
+  };
+  const failure = (e: unknown) => text(e instanceof Error ? e.message : String(e), true);
+
+  server.registerTool("fleet_read", {
+    title: "Read a remote text file",
+    description: "Read a text file on one host as numbered lines, with the anchor fleet_edit and "
+      + "fleet_write need. Up to 2 MiB; shows 2000 lines unless `to` is set.",
+    inputSchema: z.object({
+          ...fileArgs,
+          from: z.number().int().positive().optional().describe("First line (default 1)."),
+          to: z.number().int().positive().optional().describe("Last line (inclusive)."),
+        }),
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ host, path, from, to, sudo, wsl }) => {
+    try {
+      return text(formatRead(await readRemoteText(cfg, await routeSelector(cfg, host), path, { from, to, sudo, wsl })));
+    } catch (e) { return failure(e); }
+  });
+
   // ── mutating tools (skipped when readOnly — the kill-switch) ─────────────────
   if (opts.readOnly) return server;
+
+  server.registerTool("fleet_edit", {
+    title: "Edit a remote file",
+    description: "Edit a file read with fleet_read. Each edit is {old, new, all?} (old must match "
+      + "exactly once unless all) or {lines: \"N-M\", new} from that read. All or nothing; refused "
+      + "if the file changed since the read. Returns the new anchor and changed lines.",
+    inputSchema: z.object({
+          ...fileArgs,
+          anchor: z.string().describe("Anchor from fleet_read or the previous fleet_edit/fleet_write."),
+          edits: z.array(z.object({
+            old: z.string().optional(),
+            new: z.string().optional().describe("Replacement; omitted deletes."),
+            all: z.boolean().optional(),
+            lines: z.string().optional(),
+          }).strict()).min(1),
+        }),
+    annotations: { openWorldHint: true },
+  }, async ({ host, path, anchor, edits, sudo, wsl }) => {
+    try {
+      const results = await editRemoteFile(cfg, await routeSelector(cfg, host), path, editItems(edits, "edits"), { anchor, sudo, wsl });
+      return text(renderFileWrites(results, (i) => `${results[i]!.replacements} replaced`), results.some((r) => !r.ok));
+    } catch (e) { return failure(e); }
+  });
+
+  server.registerTool("fleet_write", {
+    title: "Write a remote file",
+    description: "Replace a whole file read with fleet_read (pass its anchor), or create a file "
+      + "that does not exist (omit anchor). Atomic. Returns the new anchor.",
+    inputSchema: z.object({
+          ...fileArgs,
+          content: z.string(),
+          anchor: z.string().optional().describe("Anchor from fleet_read; omit only to create."),
+        }),
+    annotations: { openWorldHint: true },
+  }, async ({ host, path, content, anchor, sudo, wsl }) => {
+    try {
+      const results = await writeRemoteText(cfg, await routeSelector(cfg, host), path, content, { anchor, sudo, wsl });
+      return text(renderFileWrites(results, (i) => `${results[i]!.created ? "created" : "replaced"} ${results[i]!.bytes} bytes`), results.some((r) => !r.ok));
+    } catch (e) { return failure(e); }
+  });
 
   // Registered behind the kill-switch: capturing runs commands on the host and
   // (on Windows) registers a one-shot scheduled task — not read-only in effect.

@@ -36,7 +36,8 @@ matters once a program is the one typing.
   away. A refused command stops before it contacts any host.
 - Desktop automation works on Windows, macOS, Linux and Android. Controls can be
   addressed by label from the accessibility tree, and each click reports from the
-  window's pixels whether anything changed.
+  window's pixels whether anything changed. On a Mac or Windows PC one `computer` call
+  sends a list of steps to a background window and returns what changed.
 - Each OS on a dual-boot machine gets its own host key, so a command meant for one
   OS fails instead of running on the other.
 - Logical routes prefer a fast connection and fall back to another, and long jobs
@@ -93,6 +94,9 @@ fleet jobs wait web:mqtn19-9px --until 'Recovered.*1/1'   # block until match (o
 fleet jobs kill web:mqtn19-9px   # signal the whole job process-group
 fleet jobs prune                    # GC finished job spools
 fleet cp -r ./dist web:~/dist    # copy a dir (recursive); pull with  cp web:~/f.log ./
+fleet read web:/etc/app.conf       # numbered lines under a header with the file's anchor
+fleet edit web:/etc/app.conf --anchor 3f9a1c0b2d4e --old 'port=1' --new 'port=2'   # refuses if the file changed since
+fleet write web:~/notes.txt --content-file -   # create; --anchor A replaces an existing file
 fleet diff web:/etc/nginx/nginx.conf ./nginx.conf   # unified diff of two files, each remote or local; exit 1 if they differ
 fleet cp --resume big.tar web:~/   # rsync --partial: rerun after a drop to continue
 fleet restart @linux cloudflared   # restart a configured service (fans out across the selector)
@@ -278,6 +282,15 @@ fails, nothing is written. A miss reports the likely cause by line number
 quoting file content. `--sudo` edits a root-owned file through passwordless
 `sudo -n` on POSIX hosts.
 
+`fleet read` prints one text file as numbered lines under a header with its anchor,
+the first 12 hex digits of the SHA-256 of the file's bytes. `fleet edit --anchor A` and
+`fleet write --anchor A` check that anchor on the host and refuse with "changed since
+read" when the file is different, so an agent never overwrites someone else's change.
+Every write prints the next anchor. `edit --lines N[-M]` replaces whole lines, and
+`write` without an anchor only creates a file. A write is staged beside the target and
+renamed over it with the same mode, owner and ACL. Files over 2 MiB and binary files are
+refused; use `fleet cp`.
+
 Screenshot commands require a local PNG/WebP artifact before reporting success.
 Transfers use temporary files and preserve existing output on failure. Windows
 capture checks its interactive task's completion and error records, then removes
@@ -288,6 +301,9 @@ the task and temporary control files.
 `jobs list` aliases the bare listing command; `jobs tail --lines N` aliases `-n N`.
 Addressed commands accept both `host:id` and `host id`. Use `--json` for one JSON
 result; live `tail --follow` cannot combine with `--json`.
+
+Every job also has an address, `fleet://<host>/job/<id>`, which `spawn` and `jobs list`
+print and every addressed command accepts.
 
 Linux and macOS cancellation tracks descendant identities through TERM and KILL,
 including children that survive their runner. Exit records are published atomically.
@@ -342,8 +358,74 @@ at the console.
 
 ## Computer use (`fleet cu`)
 
-`fleet shot` captures a remote desktop. `fleet cu` clicks, types and reads window
-state on it by driving [cua-driver](https://github.com/trycua/cua) on the host.
+`fleet shot` captures a remote desktop. For app windows there are three drivers, each
+running in the host's logged-in session:
+
+| Host | Driver | Use it through |
+|---|---|---|
+| Mac | [machand](https://github.com/safzanpirani/machand) | the `computer` tool |
+| Windows | [winhand](https://github.com/safzanpirani/winhand), with `"cuBackend": "winhand"` on the host | the `computer` tool or `fleet cu` |
+| Any desktop, and the default | [cua-driver](https://github.com/trycua/cua) | `fleet cu` |
+
+### The `computer` tool
+
+`fleet mcp cu` serves one tool that is built for agents. A call names an app, sends every
+step the agent already knows and returns what changed. The app stays in the background, so
+the person at the machine keeps their front window and mouse.
+
+```json
+{"host":"mac","app":"TextEdit","actions":[
+  {"do":"menu","text":"File > New"},
+  {"do":"type","text":"Groceries"},
+  {"do":"key","text":"cmd+a"},
+  {"do":"key","text":"cmd+b"}]}
+```
+
+- `{"host":"mac"}` lists the open apps. An app without actions shows its controls, each with
+  a number that stays the same while the control exists. `find` narrows the list, and
+  `picture` adds an image.
+- The actions are `click`, `double_click`, `right_click`, `type`, `set`, `key`, `menu` (Mac),
+  `scroll`, `wait`, `open` and `window`. `on` names a control by number, by exact name, or by
+  `[x,y]` in the last picture.
+- Steps run in order and stop at the first failure. The reply says which steps were not done.
+- Leave `host` out for the Mac that fleet runs on. That needs no fleet config.
+
+**Agents with a shell get the best speed from [mcpc](https://github.com/apify/mcpc).** It
+keeps the server running between commands, so control numbers and connections survive and
+the agent carries no tool definitions in its context. Reading a Finder window on a Mac over
+SSH took 0.45 s through an open mcpc session and 4.7 s with `fleet cu … elements` on
+cua-driver (median of five).
+
+```sh
+npm install -g @apify/mcpc
+echo '{"mcpServers":{"fleet-cu":{"command":"fleet","args":["mcp","cu"]}}}' > fleet-cu.json
+mcpc connect ./fleet-cu.json:fleet-cu @cu      # once per session
+mcpc @cu tools-call computer '{"host":"mac","app":"TextEdit","find":"font"}'
+mcpc --json @cu tools-call computer '{"host":"mac","app":"TextEdit","picture":true}' \
+  | jq -r '.content[] | select(.type=="image").data' | base64 -d > window.jpg
+mcpc restart @cu                               # after you update fleet
+```
+
+Agents that support MCP can register `fleet mcp cu` directly. For
+[omp](https://github.com/can1357/oh-my-pi), `omp/computer.ts` provides the same tool natively.
+
+Install [machand](https://github.com/safzanpirani/machand) on the Mac itself: its two macOS
+permissions need someone at the screen once. For Windows, build a winhand release, set
+`FLEET_WINHAND_DIST` to its `dist` folder (default `~/winhand/dist`), and run:
+
+```sh
+fleet cu win-box daemon install      # needs an elevated ssh login; status | restart | remove
+fleet cu win-box observe Notepad.exe
+fleet cu win-box click Notepad.exe --label Edit
+fleet cu win-box wait Notepad.exe --text Undo
+```
+
+The `computer` tool is new and has been tested mostly on Macs. On winhand hosts the `cu_*`
+tools of the same server and the `fleet cu` verbs above are the older, better-tested route.
+
+### cua-driver
+
+`fleet cu` clicks, types and reads window state by driving cua-driver on the host.
 cua-driver is a self-contained binary that runs a `serve` daemon inside the
 interactive session and exposes computer-use tools. Like `fleet shot`, it needs a
 logged-in desktop; nothing can drive a lock screen.
@@ -476,7 +558,7 @@ fleet cu web click '{"pid":3848,"window_id":66756,"x":100,"y":200}'
   1 when a reply is a refusal, an `isError`, a failed delivery, or a lookup error such
   as `window_id_not_found`, so an agent's shell sees the failure without parsing it.
 - An image comes back only when you pass `--out` (or use `shot-window`).
-- Computer use is CLI only; the MCP server has no `cu` tools.
+- The general MCP server has no desktop input. `fleet mcp cu` is a separate server for it.
 
 ### Jev subtasks
 
@@ -730,7 +812,7 @@ triggers it more reliably than the generic wording shipped here.
 ### 3. Register the MCP server if you need it
 
 Skip this if steps 1 and 2 cover your agent. For a client that cannot run shell
-commands, or to use the read-only kill switch, fleet serves eight tools with the
+commands, or to use the read-only kill switch, fleet serves thirteen tools with the
 same config, selectors and exec over [MCP](https://modelcontextprotocol.io) on stdio.
 An agent with a shell should use the CLI, which covers every command. Register it
 per client:
@@ -772,8 +854,8 @@ Use an absolute path. The server resolves `fleet.config.json` from the repo root
 and MCP clients rarely launch from a predictable cwd. To point one client
 at a different fleet, add `"env": { "FLEET_CONFIG": "/path/to/other.json" }`.
 
-Restart the client and ask it to list tools; it should show 60 named `fleet_*`
-(18 with `FLEET_MCP_READONLY=1`).
+Restart the client and ask it to list tools; it should show 13 named `fleet_*`
+(9 with `FLEET_MCP_READONLY=1`).
 
 ### 4. If the agent doesn't run on this machine
 
@@ -789,8 +871,8 @@ FLEET_MCP_READONLY=1 FLEET_MCP_TOKEN=<long-random> bun run serve
 ### 5. Optional: let the agent use a desktop
 
 Everything above gives an agent a shell on your machines. If you also want it
-clicking and typing in GUI apps, install [cua-driver](https://github.com/trycua/cua).
-One command with a selector installs it everywhere:
+clicking and typing in GUI apps, use [the `computer` tool](#the-computer-tool) on Macs
+and Windows PCs, or install [cua-driver](https://github.com/trycua/cua) on any desktop. One command with a selector installs it everywhere:
 
 ```sh
 fleet cu @windows install       # …or a single host, or `all`
@@ -828,8 +910,8 @@ All prefixed `fleet_`, grouped by access:
 
 | Group | Tools |
 |---|---|
-| **Read-only**: carry `readOnlyHint`, always registered | `ls` · `status` · `ps` · `logs` · `jobs` · `job_log` |
-| **Mutating**: dropped by the read-only kill switch | `exec` · `screenshot` |
+| **Read-only**: carry `readOnlyHint`, always registered | `ls` · `status` · `ps` · `disk` · `ports` · `logs` · `jobs` · `job_log` · `read` |
+| **Mutating**: dropped by the read-only kill switch | `exec` · `screenshot` · `edit` · `write` |
 
 Every other command is CLI only.
 
@@ -872,10 +954,10 @@ fleet cu win-box verify notepad --label Saved
 ```
 
 A big window can list hundreds of controls, and every row costs the agent
-context. `--task TEXT` sends each row to TypeSafe's Jev relevance judge and hides
+context. `--task TEXT` sends each row to Google's Gemini Decision 2 model and hides
 only the rows it is confident the task does not need: an Explorer window at
 `C:\Windows` went from 295 rows to 18 with the Fonts folder kept. It runs only past
-30 rows, needs `TYPESAFE_API_KEY`, and lists every row when the key is missing or
+30 rows, needs `GEMINI_API_KEY`, and lists every row when the key is missing or
 the call fails. Each use is a paid API call.
 
 ### Reading pixels with Cua Perception
@@ -936,8 +1018,8 @@ FLEET_MCP_TOKEN=<long-random> bun run src/http.ts     # or: bun run serve
   (or `X-API-Key`); without it the answer is `401`. The token can run commands on
   every host, so keep it long, random and out of git. `GET /health` is the only
   unauthenticated route, and it returns only the host count and the read-only flag.
-- **Kill switch.** `FLEET_MCP_READONLY=1` drops `exec` and `screenshot`, which
-  execute on the host. The six read-only tools remain.
+- **Kill switch.** `FLEET_MCP_READONLY=1` drops `exec`, `screenshot`, `edit` and `write`.
+  The nine read-only tools remain.
 - **Binding.** The default is `127.0.0.1:8787` (`FLEET_MCP_HOST`, `FLEET_MCP_PORT`).
   Only the local cloudflared should reach it, and the token guards the public side.
 - Register in an MCP client with URL `https://<your-fleet-host>/mcp` and the
@@ -947,7 +1029,8 @@ FLEET_MCP_TOKEN=<long-random> bun run src/http.ts     # or: bun run serve
 
 ## Config (`fleet.config.json`)
 Each host has an `ssh` alias, `os` (`linux|windows|mac`), optional `wsl` distro,
-optional `winShell` (`pwsh|powershell`), optional `hostKeyAlias`, optional `sudo`
+optional `winShell` (`pwsh|powershell`), optional `cuBackend`
+(`cua|winhand`, Windows only), optional `hostKeyAlias`, optional `sudo`
 (`passwordFile`, a 0600 file whose first line is the password, or `passwordEnv`),
 and a `services` map. `--sudo` sends that password only on ssh stdin. Configuring
 `winShell` skips a shell-discovery round trip on every short-lived CLI process.
@@ -1239,7 +1322,9 @@ the host. It reads the config only and contacts nothing.
 | `NO_COLOR` / `FORCE_COLOR` | output is uncoloured unless stdout is a terminal; `NO_COLOR` always disables colour, `FORCE_COLOR=1` forces it |
 | `FLEET_WIN_SESSION` | `0` turns off the kept-open PowerShell session that makes repeat Windows execs take ~50-250 ms instead of ~0.6 s |
 | `FLEET_WIN_SESSION_IDLE_S` | idle seconds before that session closes (default 600; beats `winSessionIdleS`) |
-| `TYPESAFE_API_KEY` | enables `fleet cu … task`, which runs a bounded subtask with Jev choosing each action (one paid call per step), and `fleet cu … elements --task` (paid call; fails open). `FLEET_JEV_CONFIG` may name a JSON file with `apiKey` instead |
+| `GEMINI_API_KEY` | enables `fleet cu … elements --task` (fails open). `FLEET_FOCUS_KEYS` may name a file with more keys, one per line |
+| `FLEET_WINHAND_DIST` | folder with winhand release builds for `fleet cu <host> daemon install` (default `~/winhand/dist`) |
+| `TYPESAFE_API_KEY` | enables `fleet cu … task`, which runs a bounded subtask with Jev choosing each action (one paid call per step). `FLEET_JEV_CONFIG` may name a JSON file with `apiKey` instead |
 | `FLEET_NO_SSH_MUX` | `1` disables SSH connection multiplexing, beating the `sshMux` setting. By default fleet reuses one master connection per host (`ControlMaster=auto`, `ControlPersist=60s`, sockets under `~/.fleet/ssh/`) so fan-outs and poll loops don't re-handshake; a wedged socket is fixed by this flag or `rm ~/.fleet/ssh/cm-*` |
 | `FLEET_SSH_MUX` | `config` defers multiplexing to `~/.ssh/config` (no fleet Control options) |
 | `FLEET_SSH_PERSIST` | `ControlPersist` of fleet's control masters (default `60s`; beats `sshPersist`) |
@@ -1380,4 +1465,4 @@ and runs help without configuration before replacing `dist/fleet-local`.
 real CLI with everyday tasks (Calculator arithmetic, a new folder in Explorer, a
 character from Character Map, the device name from Settings), checks each result
 through the app's own state or the file system, and closes what it opened.
-`--paid` adds the `elements --task` case, which calls the TypeSafe API.
+`--paid` adds the `elements --task` case, which calls the Gemini API.

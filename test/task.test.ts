@@ -251,11 +251,10 @@ test("cua-driver elements map to operations, addressed by role, label and positi
   expect(v.elements.find((e) => e.id === "e6")!.valueType).toBe("number");
   expect(refs.get("e1")!.locator).toEqual({ label: "OK", role: "Button", nth: 1 });
   expect(refs.get("e5")!.locator).toEqual({ label: "OK", role: "Button", nth: 2 });
-  // Off Windows a token dies with its read, so an unlabelled control is read-only;
-  // on Windows the token survives and addresses it.
+  // Verified input takes a fresh snapshot, so a saved token cannot be an address.
   const onWindows = desktopView(elements([cu(3, "DataItem", "", ["invoke"])]), "windows");
-  expect(onWindows.view.elements[0]!.actions).toEqual(["CLICK", "DOUBLE_CLICK"]);
-  expect(onWindows.refs.get("e3")!.locator).toEqual({ token: "s1:3" });
+  expect(onWindows.view.elements[0]!.actions).toEqual([]);
+  expect(onWindows.refs.get("e3")!.locator).toBeUndefined();
 });
 
 test("a task works in a modal dialog over its window, not in another document window", () => {

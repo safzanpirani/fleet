@@ -12,7 +12,7 @@
  */
 import type { Host } from "./config.ts";
 import { proxyControlKey, proxyOpts, proxyReachableCached } from "./proxy.ts";
-import { hostKeyOpts, resolveProxy } from "./config.ts";
+import { activeConfig, hostKeyOpts, resolveProxy } from "./config.ts";
 import { doneGraceMs, execTimeoutMs, probeTimeout, sshMux, sshPersist } from "./settings.ts";
 import { dtExec, dtProbe, dtPush, dtPull } from "./daytona.ts";
 import { trySessionExec, winSessionEnabled } from "./winsession.ts";
@@ -41,15 +41,13 @@ import { fleetStateDir } from "./perms.ts";
 // not the same as deferring the ROUTE.
 // FLEET_SSH_PERSIST (or settings.sshPersist) sets the persist duration (e.g. "30m").
 let _muxDir: string | null = null;
+const NO_MUX_OPTS = ["-o", "ControlMaster=no", "-o", "ControlPath=none"] as const;
 
-/** Multiplexing options for a host. Empty when mux is off, deferred to ssh
- *  config, or on Windows (Win32 OpenSSH has no unix-socket multiplexing — handing
- *  it ControlMaster/ControlPath makes every ssh fail with
- *  "mux_client_request_session: read from master failed", which `fleet ls` then
- *  reports as a dead host). */
+/** Off overrides ~/.ssh/config. Config mode defers to it; Win32 OpenSSH has
+ *  no Unix-socket multiplexing, so fleet doesn't set up its own there. */
 export function muxOpts(host: Host): string[] {
   const mode = sshMux(host).value;
-  if (mode === "off") return [];
+  if (mode === "off") return [...NO_MUX_OPTS];
   if (process.platform === "win32") return [];
   if (mode === "config") return [];   // honour ControlMaster/ControlPath from ~/.ssh/config
   // Private (0700), tightened once if wider; never fatal: ssh falls back to
@@ -58,8 +56,10 @@ export function muxOpts(host: Host): string[] {
   // `%C` covers the address, not the host key alias. Two boots of one machine
   // answer on the same address, so the alias keeps their masters apart.
   const alias = host.hostKeyAlias ? `-${host.hostKeyAlias}` : "";
+  // A master whose route died (the Mac slept or changed address) would hold every
+  // client that attaches to it until TCP gives up; keepalives end it in ~10 s.
   return ["-o", "ControlMaster=auto", "-o", `ControlPath=${join(_muxDir, `cm-%C-${proxyControlKey(host)}${alias}`)}`,
-    "-o", `ControlPersist=${sshPersist(host)}`];
+    "-o", `ControlPersist=${sshPersist(host)}`, "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"];
 }
 
 /** Win32-OpenSSH's sshd hands its session a table of POSIX fd types in a
@@ -86,10 +86,9 @@ export function connOpts(host: Host): string[] {
   return [...proxyOpts(host), ...hostKeyOpts(host), ...muxOpts(host)];
 }
 
-/** A one-shot connection that reuses no master and creates none — for `doctor`,
- *  and as the bounded fallback when a wedged master refuses a session. */
+/** A one-shot connection that reuses no master and creates none. */
 export function freshConnOpts(host: Host): string[] {
-  return [...proxyOpts(host), ...hostKeyOpts(host), "-o", "ControlMaster=no", "-o", "ControlPath=none"];
+  return [...proxyOpts(host), ...hostKeyOpts(host), ...NO_MUX_OPTS];
 }
 
 export interface ExecResult {
@@ -101,6 +100,9 @@ export interface ExecResult {
   /** Set when fleet stopped waiting at the deadline; stdout/stderr hold what
    *  arrived before it. */
   timedOut?: true;
+  /** The command never started: ssh found no route, or Windows startup timed out
+   *  before the start marker. Running it on another route cannot run it twice. */
+  notStarted?: true;
 }
 
 export interface ExecOptions {
@@ -126,6 +128,10 @@ export interface ExecOptions {
 
 /** After fleet stops a call, how long to let already-sent output drain. */
 const STOP_DRAIN_MS = 500;
+
+// ConnectTimeout does not cover DNS, an existing mux session, or remote
+// shell startup. Bound those stages separately from the program's runtime.
+const WIN_SSH_STARTUP_MS = 20_000;
 
 /** Read a stream to a string incrementally; `cancel` abandons it early. */
 function drain(stream: ReadableStream<Uint8Array>, onText?: (text: string) => void) {
@@ -163,7 +169,7 @@ export function doneMarker(): string {
  *  native exit code when the last statement failed, or N for `exit N`. In a
  *  script file `exit N` ends only that script and sets $LASTEXITCODE; in a
  *  scriptblock it ended pwsh, and the code collapsed to 1. */
-export function withDoneMarker(script: string, shell: Shell, marker: string): string {
+export function withDoneMarker(script: string, shell: Shell, marker: string, startMarker?: string): string {
   // bash -s reads the program from stdin, so a command in it that reads stdin
   // (cua-driver, ssh, ffmpeg) swallowed every line after itself. bash parses
   // the subshell whole before running it, so the body gets an empty stdin and
@@ -171,7 +177,7 @@ export function withDoneMarker(script: string, shell: Shell, marker: string): st
   // of the login shell: with errexit still on, Ubuntu's ~/.bash_logout fails at
   // `clear_console` and replaced the script's exit code with 1.
   if (shell !== "powershell")
-    return `trap 'fleet_rc=$?; printf "\n%s%s\n" "${marker}" "$fleet_rc" 1>&2' EXIT\n(\n${script}\n) </dev/null`;
+    return `${startMarker ? `printf '\\n%s\\n' '${startMarker}' >&2\n` : ""}trap 'fleet_rc=$?; printf "\n%s%s\n" "${marker}" "$fleet_rc" 1>&2' EXIT\n(\n${script}\n) </dev/null`;
   // The program travels base64-encoded: pwsh decodes a stdin program in the
   // console's legacy codepage, so any non-ASCII character in it arrived
   // garbled. The temp file keeps the program's own line numbers and carries a
@@ -188,6 +194,7 @@ $__fleetFell = $false
 $__fleetFile = Join-Path ([IO.Path]::GetTempPath()) ('fleet_' + [guid]::NewGuid().ToString('N') + '.ps1')
 try {
   [IO.File]::WriteAllText($__fleetFile, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')), (New-Object Text.UTF8Encoding $true))
+  ${startMarker ? `[Console]::Error.WriteLine([Environment]::NewLine + '${startMarker}')` : ""}
   # Out-Default here ends with the program, so a table formatter holding the
   # program's objects flushes before the completion marker, not after it.
   . $__fleetFile | Out-Default
@@ -288,7 +295,8 @@ function withCwdPwsh(cmd: string, cwd: string): string {
 type WinBin = "pwsh" | "powershell";
 const winBinCache = new Map<string, WinBin>();
 
-export async function resolveWinBin(host: Host, timeoutMs = 0): Promise<WinBin> {
+export async function resolveWinBin(host: Host, timeoutMs = WIN_SSH_STARTUP_MS, fresh = false, signal?: AbortSignal): Promise<WinBin> {
+  if (signal?.aborted) return "powershell";
   const forced = process.env.FLEET_WIN_SHELL as WinBin | undefined;
   if (forced === "pwsh" || forced === "powershell") return forced;
   if (host.winShell) return host.winShell;
@@ -297,40 +305,45 @@ export async function resolveWinBin(host: Host, timeoutMs = 0): Promise<WinBin> 
   const detected = await (async (): Promise<WinBin | undefined> => {
     // probe via the always-present Windows PowerShell
     const inner = `if (Get-Command pwsh -EA SilentlyContinue) { 'pwsh' } else { 'powershell' }`;
-    const proc = Bun.spawn(["ssh", ...connOpts(host), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host.ssh,
+    const deadline = performance.now() + timeoutMs;
+    const connection = fresh ? [...freshConnOpts(host), "-o", "ClearAllForwardings=yes"] : connOpts(host);
+    const proc = Bun.spawn(["ssh", ...connection, "-o", "BatchMode=yes",
+      "-o", `ConnectTimeout=${Math.max(1, Math.ceil(timeoutMs / 1000))}`, host.ssh,
       "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", b64utf16le(inner)],
       { stdout: "pipe", stderr: "ignore", env: sshEnv() });
     const out = drain(proc.stdout);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const expired = new Promise<undefined>((resolve) => {
-      if (timeoutMs > 0) timer = setTimeout(() => {
-        proc.kill("SIGKILL");
-        // A shared master can retain stdout after this SSH process exits.
-        out.cancel();
-        resolve(undefined);
-      }, timeoutMs);
-    });
+    const expired = Promise.withResolvers<undefined>();
+    const cancel = () => {
+      try { proc.kill("SIGKILL"); } catch { /* already exited */ }
+      // A shared master can retain stdout after this SSH process exits.
+      out.cancel();
+      expired.resolve(undefined);
+    };
+    const timer = setTimeout(cancel, Math.max(0, deadline - performance.now()));
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
       const code = await Promise.race([
         Promise.all([out.done, proc.exited]).then(([, code]) => code),
-        expired,
+        expired.promise,
       ]);
-      if (code !== 0) return undefined;
+      if (code !== 0 || signal?.aborted || performance.now() >= deadline) return undefined;
       return out.text().includes("pwsh") ? "pwsh" : "powershell";
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
     }
   })().catch(() => undefined);
-  // A timeout or failed connection says nothing about the installed shell.
+  // A timeout, cancellation, or failed connection cannot identify the shell.
   if (detected) winBinCache.set(host.ssh, detected);
   return detected ?? "powershell";
 }
 
-export function buildArgs(host: Host, command: string, shell: Shell, winBin: WinBin = "powershell", cwd?: string, fresh = false, wslRoot = false): {
+export function buildArgs(host: Host, command: string, shell: Shell, winBin: WinBin = "powershell", cwd?: string, fresh = false, wslRoot = false, connectTimeout = 15): {
   args: string[];
   stdin?: Uint8Array;
 } {
-  const ssh = ["ssh", ...(fresh ? freshConnOpts(host) : connOpts(host)), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host.ssh];
+  const connection = fresh ? freshConnOpts(host) : connOpts(host);
+  const ssh = ["ssh", ...connection, "-o", "BatchMode=yes", "-o", `ConnectTimeout=${connectTimeout}`, host.ssh];
 
   if (host.os === "windows") {
     if (shell === "bash")
@@ -361,38 +374,77 @@ export function buildArgs(host: Host, command: string, shell: Shell, winBin: Win
     stdin: new TextEncoder().encode(script + "\n") };
 }
 
-/** Windows PowerShell 5.1 serializes its error/progress streams over ssh as a
- *  CLIXML blob ("#< CLIXML" + XML) — progress records ("Preparing modules…")
- *  are pure noise, and real error text is buried in <S S="Error"> elements.
- *  Decode: keep Error-stream strings (XML-unescaped, _x****_ codepoints
- *  restored), drop everything else. Non-CLIXML stderr passes through as-is. */
+/** Windows PowerShell 5.1 mixes CLIXML records with plain stderr, even between
+ *  the CLIXML header and its XML. Keep plain text and decoded error records. */
 export function stripClixml(stderr: string): string {
-  if (!stderr.includes("#< CLIXML")) return stderr;
-  const before = stderr.slice(0, stderr.indexOf("#< CLIXML"));
-  const xml = stderr.slice(stderr.indexOf("#< CLIXML"));
-  const errs: string[] = [];
-  const re = /<S S="Error">([\s\S]*?)<\/S>/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml)) !== null) {
-    const text = m[1]!
-      .replace(/_x([0-9A-Fa-f]{4})_/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-      .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
-    errs.push(text);
-  }
-  return (before + errs.join("")).trimEnd();
+  const header = stderr.indexOf("#< CLIXML");
+  if (header < 0) return stderr;
+  const decoded = stderr.slice(header).replace(/#< CLIXML(?:\r?\n|$)|<Objs\b[\s\S]*?(?:<\/Objs>|$)/g, (record) => {
+    if (record.startsWith("#")) return "";
+    const errors: string[] = [];
+    for (const [, text] of record.matchAll(/<S S="Error">([\s\S]*?)<\/S>/g)) {
+      errors.push(text!
+        .replace(/_x([0-9A-Fa-f]{4})_/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+        .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&"));
+    }
+    if (!record.endsWith("</Objs>")) {
+      // A channel error can arrive after PowerShell's final XML is cut short.
+      // Don't leak fragments of that XML; keep only recognizable SSH lines.
+      const lastRecord = Math.max(record.lastIndexOf("</S>"), record.lastIndexOf("</Obj>"));
+      const tail = lastRecord < 0 ? record : record.slice(record.indexOf(">", lastRecord) + 1);
+      const diagnostics = tail.match(/^(?:ssh:|kex_exchange_identification:|banner exchange:|Connection (?:closed|reset) by\b)[^\r\n]*/gm);
+      if (diagnostics) {
+        const decoded = errors.join("").trimEnd();
+        return decoded ? `${decoded}\n${diagnostics.join("\n")}` : diagnostics.join("\n");
+      }
+    }
+    return errors.join("");
+  });
+  return (stderr.slice(0, header) + decoded).trimEnd();
 }
 
 /** Run one command on one host under a wall-clock cap. ssh's ConnectTimeout
  *  only bounds the CONNECTION — a remote command that hangs would otherwise
  *  block forever. The cap: per-call `opts.timeoutMs`, else FLEET_EXEC_TIMEOUT
- *  (seconds), else the host's execTimeoutS setting, else none (0). On expiry
- *  the local ssh is killed and the result is exit 124 (timeout(1) convention). */
+ *  (seconds), else the host's execTimeoutS setting. With no runtime cap,
+ *  Windows SSH startup has a single 20-second budget. On expiry: exit 124. */
 export async function exec(
   host: Host,
   command: string,
   shell: Shell = "auto",
   opts: ExecOptions = {},
+): Promise<ExecResult> {
+  const first = await execOnce(host, command, shell, opts);
+  if (!first.notStarted) return first;
+  const twin = tailscaleTwin(host);
+  if (!twin) return first;
+  const why = first.stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? `exit ${first.code}`;
+  const second = await execOnce(twin, command, shell, opts);
+  const note = `fleet: ${host.name}: LAN route failed (${why}); ran on ${twin.name} over Tailscale`;
+  return { ...second, host: host.name, stderr: [note, second.stderr].filter(Boolean).join("\n") };
+}
+
+/** The Tailscale host of the dual-boot machine whose boot reaches `host` over the
+ *  LAN (`machines.<m>.boots.<os>.lan`), or undefined. */
+export function tailscaleTwin(host: Host): Host | undefined {
+  const cfg = activeConfig();
+  for (const machine of Object.values(cfg?.machines ?? {})) {
+    for (const boot of Object.values(machine.boots)) {
+      if (boot.lan === host.name && boot.host !== host.name) return cfg?.hosts[boot.host];
+    }
+  }
+  return undefined;
+}
+
+/** ssh's own messages for a connection that never reached a shell. */
+const NO_ROUTE = /^(?:ssh: connect to host .*|ssh: Could not resolve hostname .*|kex_exchange_identification: .*|Connection timed out during banner exchange|Connection closed by .* port \d+|ssh_dispatch_run_fatal: Connection to .*: Operation timed out)\r?$/m;
+
+async function execOnce(
+  host: Host,
+  command: string,
+  shell: Shell,
+  opts: ExecOptions,
 ): Promise<ExecResult> {
   if (host.transport === "daytona") {
     if (shell !== "auto" && shell !== "bash")
@@ -404,20 +456,22 @@ export async function exec(
     ? (host.os === "windows" ? "powershell" : "bash")
     : shell;
   const timeoutMs = opts.timeoutMs ?? execTimeoutMs(host);
-  const startedAt = Date.now();
-  const winBin = host.os === "windows" && resolved !== "bash"
-    ? await resolveWinBin(host, timeoutMs) : "powershell";
-  const remainingMs = timeoutMs > 0 ? timeoutMs - (Date.now() - startedAt) : 0;
-  if (timeoutMs > 0 && remainingMs <= 0)
-    return { host: host.name, ok: false, code: 124, stdout: "", timedOut: true,
-      stderr: `fleet: command timed out after ${Math.round(timeoutMs / 1000)}s` };
+  const windows = host.os === "windows";
+  const startupOnly = windows && timeoutMs === 0;
+  const budgetMs = startupOnly ? WIN_SSH_STARTUP_MS : timeoutMs;
+  const deadline = budgetMs > 0 ? performance.now() + budgetMs : Infinity;
+  const timeoutReason = `fleet: ${startupOnly ? "Windows SSH command startup" : "command"} timed out after ${Math.round(budgetMs / 1000)}s`;
+  const winBin = windows && resolved !== "bash"
+    ? await resolveWinBin(host, deadline - performance.now(), opts.fresh) : "powershell";
+  if (performance.now() >= deadline)
+    return { host: host.name, ok: false, code: 124, stdout: "", timedOut: true, notStarted: true, stderr: timeoutReason };
   const marker = doneMarker();
   const reportShell: Shell = resolved === "powershell" ? "powershell" : "bash";
   // The cwd change goes INSIDE the wrapper, so a missing directory is a
   // reported failure rather than a statement PowerShell steps past.
   const located = opts.cwd ? (reportShell === "powershell" ? withCwdPwsh : withCwdBash)(command, opts.cwd) : command;
   if (resolved === "powershell" && winBin === "pwsh" && winSessionEnabled(host) && !opts.fresh) {
-    const s = await trySessionExec(host, located, remainingMs);
+    const s = await trySessionExec(host, located, timeoutMs > 0 ? Math.max(1, deadline - performance.now()) : 0);
     if (s) {
       const err = stripClixml(s.stderr.trimEnd());
       if (s.timedOut) return { host: host.name, ok: false, code: 124, stdout: s.stdout, timedOut: true,
@@ -425,7 +479,14 @@ export async function exec(
       return { host: host.name, ok: s.code === 0, code: s.code, stdout: s.stdout, stderr: err.trim() };
     }
   }
-  const { args, stdin } = buildArgs(host, withDoneMarker(located, reportShell, marker), resolved, winBin, undefined, opts.fresh, opts.wslRoot);
+  const startMarker = startupOnly ? marker.replace("_DONE_", "_START_") : undefined;
+  const startLine = startMarker ? new RegExp(`(?:^|\\r?\\n)${startMarker}\\r?\\n`) : undefined;
+  const script = withDoneMarker(located, reportShell, marker, startMarker);
+  const remainingMs = deadline - performance.now();
+  if (remainingMs <= 0)
+    return { host: host.name, ok: false, code: 124, stdout: "", timedOut: true, notStarted: true, stderr: timeoutReason };
+  const { args, stdin } = buildArgs(host, script, resolved, winBin, undefined, opts.fresh, opts.wslRoot,
+    windows ? Math.max(1, Math.ceil(remainingMs / 1000)) : undefined);
 
   const proc = Bun.spawn(args, {
     stdin: stdin ?? "ignore",
@@ -438,56 +499,69 @@ export async function exec(
   // pipes: they stay open until the REMOTE command ends. Once fleet stops a
   // call (timeout, or the completion marker's grace), it returns what it has
   // after a short drain instead of waiting for that end-of-output.
-  let timedOut = false;
-  let released = false;
+  let stoppedBy: "timeout" | "released" | undefined;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onStop: () => void = () => {};
   const stopped = new Promise<void>((resolve) => { onStop = resolve; });
-  function stop(why: "timeout" | "released") {
-    if (timedOut || released) return;
-    if (why === "timeout") timedOut = true; else released = true;
-    proc.kill(why === "timeout" ? "SIGKILL" : "SIGTERM");
+  function stop(why: NonNullable<typeof stoppedBy>) {
+    if (stoppedBy) return;
+    stoppedBy = why;
+    proc.kill(why === "released" ? "SIGTERM" : "SIGKILL");
     setTimeout(onStop, STOP_DRAIN_MS);
   }
   const completed = new RegExp(`(?:^|\\n)${marker}(?:-?\\d+|\\?)\\r?\\n`);
+  let started = false;
   const out = drain(proc.stdout);
   const errStream = drain(proc.stderr, (text) => {
-    if (graceTimer || timedOut || !completed.test(text)) return;
-    if (timeoutMs > 0 && Date.now() - startedAt >= timeoutMs) {
-      stop("timeout");
-      return;
+    if (graceTimer || stoppedBy) return;
+    const done = completed.test(text);
+    if (done || startLine?.test(text)) started = true;
+    if (timer && (done || startLine?.test(text))) {
+      if (performance.now() >= deadline) {
+        stop("timeout");
+        return;
+      }
+      clearTimeout(timer);
+      timer = undefined;
     }
     // The command finished on time; only its output-drain grace remains.
-    if (timer) clearTimeout(timer);
-    graceTimer = setTimeout(() => stop("released"), doneGraceMs(host));
+    if (done) graceTimer = setTimeout(() => stop("released"), doneGraceMs(host));
   });
-  if (timeoutMs > 0) timer = setTimeout(() => stop("timeout"), remainingMs);
+  if (budgetMs > 0) timer = setTimeout(() => stop("timeout"), Math.max(0, deadline - performance.now()));
   const finished = await Promise.race([
     Promise.all([out.done, errStream.done, proc.exited]).then(() => true),
     stopped.then(() => false),
   ]);
+  // A process and both pipes can finish before an overdue timer callback runs.
+  if (finished && timer && !stoppedBy && performance.now() >= deadline) stoppedBy = "timeout";
   if (!finished) { out.cancel(); errStream.cancel(); }
   const exited = finished ? await proc.exited : (proc.exitCode ?? 1);
   const stdout = out.text();
-  const rawErr = errStream.text();
-  if (timer) clearTimeout(timer);
-  if (graceTimer) clearTimeout(graceTimer);
+  const rawErr = startLine ? errStream.text().replace(startLine, "") : errStream.text();
+  clearTimeout(timer);
+  clearTimeout(graceTimer);
   const done = takeDoneMarker(rawErr, marker);
   // Two concurrent calls can both try to become the master; the loser says so
   // and runs unmultiplexed. That is ssh's bookkeeping, not the command's stderr.
   const stderr = done.stderr.replace(/^ControlSocket .* already exists, disabling multiplexing\r?\n?/gm, "");
   const err = host.os === "windows" ? stripClixml(stderr.trimEnd()) : stderr.trimEnd();
-  if (timedOut) return { host: host.name, ok: false, code: 124, timedOut: true,
-    stdout,
-    stderr: (err + `\nfleet: command timed out after ${Math.round(timeoutMs / 1000)}s`).trim() };
+  // No start marker, no marker status, no output: the shell never ran.
+  const notStarted = !started && typeof done.code !== "number" && stdout === ""
+    && (startLine !== undefined || (exited === 255 && NO_ROUTE.test(err)))
+    && (stoppedBy === "timeout" ? startupOnly : exited === 255)
+    ? { notStarted: true as const } : {};
+  if (stoppedBy === "timeout") {
+    return { host: host.name, ok: false, code: 124, timedOut: true, stdout, ...notStarted,
+      stderr: (err + `\n${timeoutReason}`).trim() };
+  }
   // The marker's status wins when it has one: it survives a session fleet had
   // to stop waiting for, and it carries Windows exit codes above 1.
   const code = typeof done.code === "number" ? done.code
-    : released ? 1 : exited;
-  const note = released && done.code === null
+    : stoppedBy === "released" ? 1 : exited;
+  const note = stoppedBy === "released" && done.code === null
     ? "\nfleet: stopped waiting after the command finished; its exit status was not observable" : "";
-  return { host: host.name, ok: code === 0, code, stdout,
+  return { host: host.name, ok: code === 0, code, stdout, ...notStarted,
     stderr: (err + note).trim() };
 }
 
@@ -505,7 +579,7 @@ export interface ProbeResult { up: boolean; via?: string; down?: "proxy" | "host
  *  via resolveWinBin). Capped by a wall-clock kill so a hung `.local` mDNS
  *  lookup (which ssh's ConnectTimeout does NOT bound) can't dominate a fan-out.
  *  Override the cap with FLEET_PROBE_TIMEOUT_MS or the probeTimeoutMs setting. */
-export async function probeDetail(host: Host, capMs?: number): Promise<ProbeResult> {
+export async function probeDetail(host: Host, capMs?: number, { fresh = false } = {}): Promise<ProbeResult> {
   const configured = probeTimeout(host);
   if (host.transport === "daytona") return { up: await dtProbe(host, capMs ?? configured.ms) };
   const proxy = resolveProxy(host);
@@ -517,7 +591,8 @@ export async function probeDetail(host: Host, capMs?: number): Promise<ProbeResu
     if (capMs === undefined && !configured.pinned) cap += PROXY_PROBE_BONUS_MS;
   }
   const connectTimeout = Math.max(1, Math.ceil(cap / 1000));
-  const proc = Bun.spawn(["ssh", ...connOpts(host), "-o", "BatchMode=yes", "-o", `ConnectTimeout=${connectTimeout}`,
+  const connection = fresh ? [...freshConnOpts(host), "-o", "ClearAllForwardings=yes"] : connOpts(host);
+  const proc = Bun.spawn(["ssh", ...connection, "-o", "BatchMode=yes", "-o", `ConnectTimeout=${connectTimeout}`,
     host.ssh, "echo ok"], { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: sshEnv() });
   // A killed mux client's stdout stays open in its ControlMaster until the
   // remote command ends, so the cap cancels the read too: an abandoned read
@@ -551,7 +626,10 @@ export function execStream(host: Host, command: string): Promise<number> {
   const remote = host.os === "windows"
     ? ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", b64utf16le(command)]
     : ["bash", "-lc", `'${bashEsc(command)}'`];
-  const proc = Bun.spawn(["ssh", tty ? "-tt" : "-T", ...connOpts(host), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+  // A large encoded command is sent in the mux session request alongside
+  // the stdio FDs; macOS can reject that sendmsg with "Message too long".
+  const connection = host.os === "windows" ? freshConnOpts(host) : connOpts(host);
+  const proc = Bun.spawn(["ssh", tty ? "-tt" : "-T", ...connection, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
     host.ssh, ...remote],
     { stdin: tty ? "inherit" : "ignore", stdout: "inherit", stderr: "inherit", env: sshEnv() });
   return proc.exited;
@@ -564,7 +642,7 @@ export async function sshDiagnose(host: Host, timeoutS = 8): Promise<{ ok: boole
   if (!Number.isFinite(timeoutS) || timeoutS <= 0) throw new Error("diagnostic timeout must be finite and positive");
   const start = Date.now();
   // Override config-defined masters too: doctor must test a fresh connection.
-  const proc = Bun.spawn(["ssh", "-vv", ...freshConnOpts(host),
+  const proc = Bun.spawn(["ssh", "-vv", ...freshConnOpts(host), "-o", "ClearAllForwardings=yes",
     "-o", "BatchMode=yes", "-o", `ConnectTimeout=${Math.max(1, Math.ceil(timeoutS))}`,
     host.ssh, "echo fleet-ok"], { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: sshEnv() });
   const readers = [proc.stdout.getReader(), proc.stderr.getReader()];

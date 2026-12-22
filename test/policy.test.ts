@@ -95,12 +95,9 @@ describe("policy file", () => {
   test("fleet ls --json reports policy refusals with their source", async () => {
     const cfg: FleetConfig = { hosts: { box: host("box", { disable: ["webcam"] }) } };
     setActivePolicy(policy({ disable: ["power"] }));
-    const root = mkdtempSync(join(tmpdir(), "fleet-policy-ls-"));
-    try {
-      const [r] = await lsHosts(cfg, undefined, { statePath: join(root, "state.json"), probe: async () => ({ up: true }) });
-      expect(r!.disabled).toEqual(["webcam", "power"]);
-      expect(r!.refused).toEqual([{ feature: "webcam", source: "host" }, { feature: "power", source: "policy" }]);
-    } finally { rmSync(root, { recursive: true, force: true }); }
+    const [r] = await lsHosts(cfg, undefined, { probe: async () => ({ up: true }) });
+    expect(r!.disabled).toEqual(["webcam", "power"]);
+    expect(r!.refused).toEqual([{ feature: "webcam", source: "host" }, { feature: "power", source: "policy" }]);
   });
 
   test("protected only when the file and its directory are root-owned and not group/other-writable", () => {

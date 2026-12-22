@@ -36,7 +36,13 @@ if (tool === 'status') {
     if (msg.method !== 'tools/call') continue;
     const { name, arguments: args } = msg.params;
     await log({ name, args });
+    if ((name === 'parse_visual_regions' && process.env.CUA_FIXTURE_STALL_OBSERVE === 'region') ||
+        (name === 'get_window_state' && args.include_screenshot === false && process.env.CUA_FIXTURE_STALL_OBSERVE === 'label')) await Bun.sleep(10_000);
     if (name === 'get_window_state') {
+      if (args.include_screenshot === false) {
+        const element_token = process.env.CUA_FIXTURE_NO_TOKEN ? undefined : 's000000ab:1';
+        reply(msg.id, structured({ snapshot_id: 's000000ab', elements: [{ element_index: 1, element_token, role: 'Button', label: 'Save' }] })); continue;
+      }
       const id = 'capture_fixture_' + (++serial);
       captures.set(id, { pid: args.pid, window_id: args.window_id });
       const all = await stateFile.exists() ? await stateFile.json() : [];
@@ -51,11 +57,17 @@ if (tool === 'status') {
           screenshot: { width: 800, height: 600, mime_type: 'image/png', reference: 'x' }, action_coordinate_space: { kind: 'screenshot_pixels' } },
         parser: { extension_id: 'cua-perception', extension_version: '0.0.1', model_id: 'fixture', model_version: '1' } }));
     } else {
-      if (!captures.has(args.capture_id)) { reply(msg.id, structured({ effect: 'refused', code: 'capture_not_found' })); continue; }
+      if (args.element_token !== 's000000ab:1' && !captures.has(args.capture_id)) { reply(msg.id, structured({ effect: 'refused', code: 'capture_not_found' })); continue; }
       captures.delete(args.capture_id);
       const all = await stateFile.exists() ? await stateFile.json() : [];
       all.push({ tool: name, payload: args });
       await Bun.write(stateFile, JSON.stringify(all));
+      if (process.env.CUA_FIXTURE_DROP_INPUT_REPLY === '1') process.exit(0);
+      if (process.env.CUA_FIXTURE_MCP_INPUT_REPLY) {
+        const raw = JSON.parse(process.env.CUA_FIXTURE_MCP_INPUT_REPLY);
+        await Bun.write(Bun.stdout, JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...raw }) + '\\n');
+        process.exit(0);
+      }
       reply(msg.id, process.env.CUA_FIXTURE_CLICK_REPLY ? structured(JSON.parse(process.env.CUA_FIXTURE_CLICK_REPLY)) : structured({ effect: 'confirmed' }));
     }
   }
@@ -76,11 +88,17 @@ if (tool === 'status') {
 } else {
   events.push({ tool, payload });
   await Bun.write(stateFile, JSON.stringify(events));
+  if (tool === 'verify_state') { process.stdout.write(process.env.CUA_FIXTURE_VERIFY ?? ''); process.exit(0); }
+  if (tool === process.env.CUA_FIXTURE_REPLY_TOOL) {
+    process.stdout.write(process.env.CUA_FIXTURE_REPLY ?? '');
+    process.exit(Number(process.env.CUA_FIXTURE_REPLY_EXIT ?? 0));
+  }
+  if (payload.text === 'stall') await Bun.sleep(10_000);
   if (payload.text === 'refuse') {
     process.stdout.write(process.env.CUA_FIXTURE_REPLY);
     process.exit(0);
   }
-  process.stdout.write('reply ' + tool);
+  process.stdout.write('✅ reply ' + tool);
   if (payload.text === 'reject') process.exit(17);
 }
 `, { mode: 0o755 });

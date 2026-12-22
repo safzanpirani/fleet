@@ -131,7 +131,7 @@ describe("cuInstall", () => {
       expect(outcome?.ranInstaller).toBe(runs);
       if (runs) {
         expect(action!.result.code, action!.result.stderr).toBe(0);
-        expect(action!.result.stdout).toContain("cua-driver installer trycua/cua@fixture-ref verified");
+        expect(action!.result.stdout).toContain(`installer source trycua/cua@fixture-ref verified; installing cua-driver release ${CUA_INSTALLER.driverVersion}`);
         continue;
       }
       expect(action!.result.code).toBe(1);
@@ -156,6 +156,8 @@ describe("cuInstall", () => {
       expect(cmd).not.toContain("/main/");
       expect(cmd).toContain(CUA_INSTALLER.sha256);
       expect(cmd).toContain(CUA_INSTALLER.driverVersion);
+      expect(cmd).toContain("installer source trycua/cua@");
+      expect(cmd).toContain(`installing cua-driver release ${CUA_INSTALLER.driverVersion}`);
     }
     expect(cmds.get("lin")).toContain(`CUA_DRIVER_RS_VERSION=${CUA_INSTALLER.driverVersion} /bin/bash "$fleet_cua_dir/install.sh"`);
     const win = cmds.get("win")!;

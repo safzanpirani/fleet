@@ -22,7 +22,7 @@
  *   fleet ssh <host>                  interactive shell
  *
  *   selectors: hostnames, @linux @windows @mac @gpu, custom @groups, "all",
- *              comma-mixed (e.g. vps,@gpu)
+ *              comma-mixed (e.g. web,@gpu)
  *
  * This is the ANSI presentation frontend; all real work lives in `core.ts`
  * (shared with the MCP server in `mcp.ts`).
@@ -34,11 +34,20 @@ import { isIP } from "node:net";
 import { processList, processKill } from "./procs.ts";
 import type { KillResult } from "./procs.ts";
 import { portList } from "./ports.ts";
+import { tailscalePaths, type PathKind } from "./paths.ts";
 import { format } from "node:util";
 import { assertFeature, captureSetting, loadConfig, resolveHosts } from "./config.ts";
 import { parseWatchInterval, watchLoop, type WatchRun } from "./watch.ts";
 import { runWinSessionBroker, runWinSessionTransport } from "./winsession.ts";
 import { focusElements } from "./focus.ts";
+import {
+  CU_WIN_REFUSED, cuDaemon, cuDaemonCall, cuWinBatchOp, cuWinCall, cuWinCaptureFrame, cuWinElementTarget, cuWinFailed, cuWinOp, cuWinScrollOp, cuWinRefusal, cuWinTarget,
+  describeCuDaemonStatus, formatCuWinReply, loadCuWinShot, numText, saveCuWinShot, type CuDaemonAction,
+} from "./cu-daemon.ts";
+import {
+  CU_TREE_MAX_CONTEXT, buildParentPaths, diffCuElements, formatIndexRanges, loadCuTreeSnapshot, projectCuElements, saveCuTreeSnapshot,
+  type CuTreeCacheScope, type CuTreeDiff,
+} from "./cu-tree.ts";
 import {
   androidTaskBackend, desktopTaskBackend, jevTransport, loadTaskKey, parseSubtask, runTask, stepDescription,
   type TaskResult,
@@ -56,6 +65,7 @@ import {
 import type { JobRow } from "./jobs.ts";
 import {
   pullFlag, pullVal, parseFlags, parseLeadingFlags, lsHosts, runExec, runScript, rebootRefusal, droppedStdinCheck, nestedShellNote, psInterpConflict, readScriptSource, editRemoteFile, parseEditList, diffFiles,
+  readRemoteText, formatRead, writeRemoteText, parseLineRange,
   pushFile, pullFile, parseRemoteSpec, restartService, serviceLogs, serviceLogsFollow, svcStatus, serviceTarget,
   gpuRows, diskRows, duRows, duLimit, whichRows, assertProgramName, sudoWrap, fetchDashboard, hostStatus, runRecipe, captureScreenshot, captureWebcam, prepareWebcamStream, rebootHosts,
   cuInstall, cuInstallerPin, CUA_INSTALLER, cuRun, cuTools, cuDescribe, cuRecordStart, cuRecordStop, cuRecordStatus, cuRegions, cuPerception, bootMismatchNote,
@@ -67,7 +77,7 @@ import {
 } from "./core.ts";
 import type { CuInstallerPin } from "./core.ts";
 import { currentViewport, detectWebcamVo, runWebcamStream, validateWebcamStreamOptions } from "./webcam.ts";
-import { installRemote, startRemote, stopRemote } from "./remote.ts";
+import { installRemote, runRemoteWinTransport, startRemote, stopRemote } from "./remote.ts";
 import {
   fingerprint,
   fingerprintTools,
@@ -80,13 +90,14 @@ import {
 } from "./tools.ts";
 import { selectSkills, skillsStatus, syncSkills, toolOwnedSkills } from "./skills.ts";
 import type { SkillStatusRow, SkillSyncHostResult } from "./skills.ts";
-import type { ServiceAction, CuTarget, GridOptions, CuElementLocator, EditSpec, DuResult, WhichRow, SettingRow } from "./core.ts";
+import type { ServiceAction, CuTarget, CuActResult, GridOptions, CuElementLocator, CuBatchAction, EditSpec, LineEdit, DuResult, WhichRow, SettingRow } from "./core.ts";
 import type { CuRegionLocator } from "./perception.ts";
 import {
   isAndroidHost, androidState, androidDoctor, androidElementsOf, androidShot, androidAct, androidOpen, androidApps,
   androidBootstrap, androidBatch, androidFlow, androidWait, androidRelease, androidNotifications,
   androidRecordStart, androidRecordStatus, androidRecordStop, androidRevive, androidWatch,
 } from "./android.ts";
+import { writePrivateFile } from "./perms.ts";
 import type { AndroidAction, AndroidBatchStep, AndroidChanges, AndroidDeps, AndroidElement, AndroidFlowStep, AndroidLocator, AndroidState } from "./android.ts";
 
 /** Colour only for a person at a terminal. Output piped to an agent or a file
@@ -408,6 +419,235 @@ export async function cuTaskCommand(
     + (r!.needs_input.value ? A.d(` (now ${JSON.stringify(r!.needs_input.value)})`) : "") + A.d("; add it as an input and run again"));
   if (r!.planned_action) console.log(A.d(`  ${JSON.stringify(r!.planned_action)}`));
   return ["SUBTASK_COMPLETE", "DRY_RUN"].includes(r!.status) ? 0 : 1;
+}
+
+/** `fleet cu` on a host whose cuBackend is winhand: the cu verbs as daemon
+ *  requests. The daemon is started, or installed, only when a call gets no reply. */
+export async function cuWinCommand(
+  cfg: FleetConfig, target: string, rest: string[], given: Record<string, string | true>,
+  o: { noOpen: boolean; gridStep: number; gridMinor: number; noCross: boolean; literal?: string[] },
+): Promise<number> {
+  const must = <T,>(f: () => T): T => {
+    try { return f(); } catch (error) { die(error instanceof Error ? error.message : String(error)); }
+  };
+  const verb = rest[0] === "win" ? "shot-window" : rest[0] === "observe" ? "elements" : rest[0];
+  const verbs = "windows | elements | find | click | act | set | type | key | hotkey | scroll | wait | shot-window | open | batch";
+  if (!verb) die(`usage: fleet cu ${target} ${verbs}`);
+  if (CU_WIN_REFUSED.includes(verb)) die(cuWinRefusal(`fleet cu ${verb}`));
+  if (given["--diff"] || given["--context"]) die(cuWinRefusal("elements --diff/--context"));
+  if (rest.includes("--value-file")) die(cuWinRefusal("set --value-file"));
+  if (rest.includes("--task")) die(cuWinRefusal("elements --task"));
+  const locators = ["--label", "--role", "--element"];
+  const allowed: Record<string, string[]> = {
+    windows: [], elements: ["--label", "--role"], find: ["--label", "--role"],
+    act: [...locators, "--foreground"], scroll: locators, click: [...locators, "--button", "--count", "--foreground"],
+    set: [...locators, "--submit", "--foreground"], type: locators, key: [], hotkey: [], wait: [], open: [], batch: [],
+    "shot-window": ["--out", "--grid", "--grid-step", "--grid-minor", "--no-cross-labels", "--no-open"],
+  };
+  const fits = Object.hasOwn(allowed, verb) ? allowed[verb]! : die(cuWinRefusal(`fleet cu ${verb}`));
+  const stray = Object.keys(given).filter((f) => !fits.includes(f));
+  if (o.noOpen && !fits.includes("--no-open")) stray.push("--no-open");
+  if (stray.length) die(`${stray.join(", ")} ${stray.length === 1 ? "does" : "do"} not apply to ${verb} on winhand`);
+  const json = pullFlag(rest, "--json");
+  const max = verb === "elements" || verb === "find" ? pullVal(rest, "--max") : undefined;
+  const by = verb === "scroll" ? pullVal(rest, "--by") : undefined;
+  const wait = verb === "open" ? pullVal(rest, "--wait") : undefined;
+  const file = verb === "batch" ? pullVal(rest, "--file") : undefined;
+  const text = verb === "wait" ? pullVal(rest, "--text") : undefined;
+  const gone = verb === "wait" && pullFlag(rest, "--gone");
+  const changed = verb === "wait" && pullFlag(rest, "--changed");
+  const stable = verb === "wait" && pullFlag(rest, "--stable");
+  const timeout = verb === "wait" ? pullVal(rest, "--timeout") : undefined;
+  const unknown = rest.find(arg => arg.length > 1 && arg.startsWith("-"));
+  if (unknown) die(`${unknown} does not apply to ${verb} on winhand; put -- before literal text`);
+  if (o.literal) rest.push(...o.literal);
+  const val = (f: string) => (typeof given[f] === "string" ? given[f] : undefined);
+  const element = { element: val("--element"), label: val("--label"), role: val("--role") };
+  const locating = element.element !== undefined || element.label !== undefined || element.role !== undefined;
+  const named = element.label !== undefined ? JSON.stringify(element.label) : element.element ?? element.role ?? "";
+  const usage = (args: string) => `usage: fleet cu ${target} ${verb} ${args}`;
+  const windowOf = (q: string | undefined, args: string) => must(() => cuWinTarget(q ?? die(usage(args))));
+  const fg = given["--foreground"] ? { foreground_fallback: true } : {};
+
+  let op: string;
+  let summary: string = verb;
+  let deadlineMs = 10_000;
+  let windowFilter: string | undefined;
+  let imagePath: string | undefined;
+  if (verb === "windows") {
+    if (rest.length > 2) die(usage("[FILTER]"));
+    windowFilter = rest[1];
+    op = cuWinOp("windows", undefined);
+  } else if (verb === "elements" || verb === "find") {
+    const args = "<TARGET> [FILTER] [--role R] [--max N] [--json]";
+    if (rest.length < 2 || rest.length > 3) die(usage(args));
+    if (max !== undefined && (!/^\d+$/.test(max) || Number(max) < 1)) die(`--max must be a positive integer (got '${max}')`);
+    if (rest[2] !== undefined && element.label !== undefined) die("give a filter or --label, not both");
+    const filter = rest[2] ?? element.label;
+    op = verb === "find" ? cuWinOp("find", windowOf(rest[1], args), {
+      name: filter, role: element.role, limit: max === undefined ? undefined : Number(max),
+    }) : cuWinOp("observe", windowOf(rest[1], args), {
+      ...(filter !== undefined ? { filter } : {}), ...(element.role !== undefined ? { role: element.role } : {}),
+      ...(max !== undefined ? { max_nodes: Number(max) } : {}),
+    });
+  } else if (verb === "scroll") {
+    const args = "<TARGET> up|down|left|right [AMOUNT] [--by line|page]";
+    if (rest.length < 3 || rest.length > 4) die(usage(args));
+    op = await cuWinScrollOp(cfg, target, windowOf(rest[1], args), rest[2]!, Number(rest[3] ?? 3),
+      locating ? must(() => cuWinElementTarget(element)) : undefined, by);
+  } else if (verb === "act") {
+    const args = "<TARGET> <ACTION> [JSON] [--label TEXT | --element TOKEN]";
+    if (rest.length < 3 || rest.length > 4) die(usage(args));
+    const fields = rest[3] === undefined ? {} : must(() => JSON.parse(rest[3]!));
+    if (!fields || typeof fields !== "object" || Array.isArray(fields) || "action" in fields) die(usage(args));
+    op = cuWinOp("act", windowOf(rest[1], args), {
+      kind: { action: rest[2], ...fields }, target: locating ? must(() => cuWinElementTarget(element)) : undefined, ...fg,
+    });
+    summary = rest[2]!;
+  } else if (verb === "click") {
+    const args = "<TARGET> --label TEXT [--role R] | --element TOKEN | <X> <Y>  (X Y: pixels of the shot-window image)";
+    const button = val("--button");
+    if (button !== undefined && !["left", "right", "middle"].includes(button)) die(`--button must be left, right, or middle (got '${button}')`);
+    const count = val("--count");
+    if (count !== undefined && Number(count) > 3) die("--count must be 1, 2, or 3");
+    const click = { action: "click", ...(button !== undefined ? { button } : {}), ...(count !== undefined ? { count: Number(count) } : {}) };
+    const win = windowOf(rest[1], args);
+    // A plain left click presses the control in place; the daemon moves the mouse only when there is none.
+    const plain = button === undefined && count === undefined;
+    if (rest.length === 4) {
+      if (locating) die("address the click by X Y or by --label/--element, not both");
+      const [x, y] = [rest[2]!, rest[3]!];
+      if (!/^-?\d+$/.test(x) || !/^-?\d+$/.test(y)) die(`click needs integer X Y (got '${x} ${y}')`);
+      // Pixels mean something only in the image they were read from: name its
+      // window by hwnd and send the frame it was taken at, so a moved or
+      // resized window refuses the click instead of taking it elsewhere.
+      if (!("hwnd" in win)) die(`a pixel click names the hwnd that shot-window printed: fleet cu ${target} click <HWND> ${x} ${y}`);
+      const frame = loadCuWinShot(target, win.hwnd)
+        ?? die(`no shot-window image of hwnd ${win.hwnd} on ${target} to read X Y from; take one first: fleet cu ${target} shot-window ${win.hwnd}`);
+      op = cuWinOp("act", win, { target: { by: "point", x: Number(x), y: Number(y), expect_frame: frame }, ...(plain ? { kind: { action: "invoke" }, foreground_fallback: true } : { kind: click, ...fg }) });
+      summary = `click ${x},${y}`;
+    } else {
+      if (rest.length !== 2 || !locating) die(usage(args));
+      const kind = plain ? { action: "invoke" } : click;
+      op = cuWinOp("act", win, { target: must(() => cuWinElementTarget(element)), kind, ...fg });
+      summary = `${kind.action} ${named}`;
+    }
+  } else if (verb === "set") {
+    const args = "<TARGET> <VALUE> --label TEXT [--role R] | --element TOKEN [--submit]";
+    if (rest.length !== 3 || !locating) die(usage(args));
+    const value = rest[2]!;
+    op = cuWinOp("act", windowOf(rest[1], args), {
+      target: must(() => cuWinElementTarget(element)),
+      kind: { action: "set_value", value, ...(given["--submit"] ? { submit: true } : {}) }, ...fg,
+    });
+    summary = `set_value ${named} = ${JSON.stringify(value.length > 40 ? `${value.slice(0, 40)}…` : value)}${given["--submit"] ? " + Return" : ""}`;
+  } else if (verb === "type") {
+    const args = "<TARGET> <TEXT> [--label TEXT [--role R] | --element TOKEN]";
+    if (rest.length !== 3) die(usage(args));
+    const win = windowOf(rest[1], args);
+    const typeText = { action: "type_text", text: rest[2]! };
+    // The daemon types into a named field in place when it can; otherwise it clicks
+    // the field and types only once that field really holds keyboard focus.
+    op = locating
+      ? cuWinOp("act", win, { target: must(() => cuWinElementTarget(element)), kind: typeText, foreground_fallback: true })
+      : cuWinOp("act", win, { kind: typeText });
+    summary = `type ${JSON.stringify(rest[2]!.slice(0, 40))}${locating ? ` into ${named}` : ""}`;
+  } else if (verb === "key" || verb === "hotkey") {
+    const args = verb === "key" ? "<TARGET> <KEY>  (a chord: ctrl+s)" : "<TARGET> <MODIFIER> <KEY> [KEY…]  (or one token: alt+enter)";
+    if (verb === "key" ? rest.length !== 3 : rest.length < 3) die(usage(args));
+    const keys = rest.slice(2).flatMap((k) => (k.length > 1 ? k.split("+") : [k])).map((k) => k.trim()).filter(Boolean);
+    if (!keys.length || (verb === "hotkey" && keys.length < 2)) die(usage(args));
+    op = cuWinOp("act", windowOf(rest[1], args), { kind: { action: "hotkey", keys } });
+    summary = `hotkey ${keys.join("+")}`;
+  } else if (verb === "wait") {
+    const args = "<TARGET> --text T [--gone] | --changed | --stable [--timeout MS]";
+    if (rest.length !== 2 || [text !== undefined, changed, stable].filter(Boolean).length !== 1) die(usage(args));
+    if (gone && text === undefined) die("--gone applies to --text");
+    if (timeout !== undefined && (!/^\d+$/.test(timeout) || Number(timeout) < 1 || Number(timeout) > 600_000))
+      die(`--timeout must be milliseconds from 1 to 600000 (got '${timeout}')`);
+    const condition = text !== undefined ? { kind: gone ? "text_gone" : "text_present", text } : { kind: changed ? "changed" : "stable" };
+    op = cuWinOp("wait_change", windowOf(rest[1], args), { condition, ...(timeout !== undefined ? { timeout_ms: Number(timeout) } : {}) });
+    deadlineMs = (timeout === undefined ? 5_000 : Number(timeout)) + 5_000;
+    summary = `wait ${text !== undefined ? `${gone ? "gone" : "for"} ${JSON.stringify(text)}` : condition.kind}`;
+  } else if (verb === "shot-window") {
+    const args = "<TARGET> [--out FILE.jpg|.png] [--grid]";
+    if (rest.length !== 2) die(usage(args));
+    const win = windowOf(rest[1], args);
+    imagePath = val("--out") ?? `${target}-${rest[1]!.replace(/[^a-z0-9]+/gi, "_")}-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.jpg`;
+    op = cuWinOp("capture", win, { format: /\.png$/i.test(imagePath) ? "png" : "jpeg" });
+    deadlineMs = 15_000;
+  } else if (verb === "open") {
+    if (rest.length < 2 || rest.length > 3) die(usage("<APP|PATH> [ARG] [--wait MS] [--json]"));
+    if (wait !== undefined && !/^\d+$/.test(wait)) die(`--wait must be milliseconds (got '${wait}')`);
+    op = cuWinOp("batch", undefined, { steps: [{ step: "launch", path: rest[1], ...(rest[2] !== undefined ? { args: [rest[2]] } : {}),
+      ...(wait !== undefined ? { timeout_ms: Number(wait) } : {}) }] });
+    deadlineMs = (wait === undefined ? 10_000 : Number(wait)) + 10_000;
+    summary = `open ${rest[1]}`;
+  } else {
+    const args = "[TARGET] <STEPS-JSON|-> | [TARGET] --file FILE  (daemon steps: act, observe, find, wait, focus_window, launch)";
+    if (rest.length > (file ? 2 : 3) || (!file && rest.length < 2)) die(usage(args));
+    const q = file || rest.length === 3 ? rest[1] : undefined;
+    const last = rest.at(-1)!;
+    const text = file ? await readFile(file, "utf8") : last === "-" ? await Bun.stdin.text() : last;
+    op = must(() => cuWinBatchOp(text, q === undefined ? undefined : cuWinTarget(q)));
+    deadlineMs = 60_000;
+  }
+
+  let r;
+  try { r = await cuWinCall(cfg, target, op, { deadlineMs, wantBody: imagePath !== undefined }); }
+  catch (error) { die(error instanceof Error ? error.message : String(error)); }
+  if (r.installed) console.error(A.d(`◎ installed winhand ${r.installed.version} on ${r.host} (${r.installed.reason})`));
+  const env = r.reply;
+  if (env?.ok && windowFilter !== undefined && Array.isArray(env.result?.windows)) {
+    const f = windowFilter.toLowerCase();
+    env.result.windows = env.result.windows.filter((w: Record<string, unknown>) => numText(w.hwnd) === windowFilter
+      || String(w.title ?? "").toLowerCase().includes(f) || String(w.process_name ?? "").toLowerCase().replace(/\.exe$/, "") === f.replace(/\.exe$/, ""));
+  }
+  const result = env?.result;
+  // A shot-window image is only good for `click X Y` when it is one window's
+  // capture: its hwnd is what the click must name.
+  const notWindow = imagePath !== undefined && !!env?.ok
+    && (result?.kind !== "capture" || result.hwnd === null || result.hwnd === undefined || !cuWinCaptureFrame(result));
+  if (imagePath !== undefined && r.body && !notWindow) await writePrivateFile(imagePath, r.body);
+  const image = imagePath !== undefined && r.body && !notWindow ? imagePath : undefined;
+  // Recorded in both output modes: a later `click <hwnd> X Y` reads this frame.
+  if (image) {
+    try { saveCuWinShot(target, numText(result?.hwnd), cuWinCaptureFrame(result)!); }
+    catch (error) { console.error(A.y(`▲ could not record this shot for click X Y: ${error instanceof Error ? error.message : String(error)}`)); }
+  }
+  const failed = cuWinFailed(r) || notWindow || (imagePath !== undefined && !image);
+  if (json) {
+    if (!r.raw) console.log(JSON.stringify({ host: r.host, ok: false, code: r.result.code, stderr: r.result.stderr.trim() || null }));
+    else if (imagePath !== undefined) console.log(`{"image":${JSON.stringify(image ?? null)},"reply":${r.raw}}`);
+    else console.log(windowFilter !== undefined ? JSON.stringify(env) : r.raw);
+    return !r.raw ? r.result.code || 1 : failed ? 1 : 0;
+  }
+  if (!env) {
+    printResult(r.result);
+    return r.result.code || 1;
+  }
+  if (notWindow) {
+    console.error(A.r("✗ the daemon returned a capture that is not of one window (no hwnd); it was not saved"));
+    return 1;
+  }
+  if (imagePath !== undefined && env.ok) {
+    if (!image) { console.error(A.r("✗ the capture reply carried no image")); return 1; }
+    if (given["--grid"] && !await overlayGrid(image, { step: o.gridStep, minorStep: o.gridMinor || undefined, crossLabels: !o.noCross }))
+      console.error(A.y("grid overlay skipped (need python3 + Pillow)"));
+    const hwnd = numText(result?.hwnd);
+    console.log(`${A.g("●")} ${A.d(`hwnd ${hwnd} · ${numText(result?.width)}x${numText(result?.height)} · ${String(result?.backend ?? "?")} →`)} ${image}${given["--grid"] ? A.d(" (grid)") : ""}`);
+    // The hwnd, not the selector: a title can match another window by the time of the click.
+    console.log(A.d(`click a point of it with: fleet cu ${target} click ${hwnd} X Y`));
+    if (!o.noOpen && process.platform === "darwin") Bun.spawn(["open", image], { stdout: "ignore", stderr: "ignore" });
+    return 0;
+  }
+  const lines = formatCuWinReply(env, summary, { ok: A.g, bad: A.r, warn: A.y, dim: A.d });
+  for (const l of lines.out) console.log(l);
+  for (const l of lines.err) console.error(l);
+  const launched = verb === "open" && Array.isArray(result?.steps) ? result.steps[0]?.result : undefined;
+  if (launched?.hwnd !== undefined && launched.hwnd !== null) console.log(A.d(`address it as: fleet cu ${target} elements ${numText(launched.hwnd)}`));
+  else if (launched) console.log(A.d(`the shell accepted it, but no new window was seen (it may have gone to an app already open); find it with: fleet cu ${target} windows`));
+  return failed ? 1 : 0;
 }
 
 const androidStateLine = (s: AndroidState) =>
@@ -776,8 +1016,8 @@ function printRaw(r: ExecResult): void {
 const SUBCOMMANDS = [
   "webcam",
   "config",
-  "ls", "hosts", "dt", "exec", "spawn", "watch", "jobs", "cp", "edit", "diff", "restart", "reboot", "bios", "boot", "switch", "wait",
-  "gpu", "disk", "du", "which", "ps", "ports", "kill", "status", "top", "logs", "svc", "shot", "remote", "cu", "browse", "run", "deploy", "tools", "skills", "proxy", "doctor", "hostkey", "find", "session", "drop", "completion", "ssh", "help",
+  "ls", "hosts", "dt", "exec", "spawn", "watch", "jobs", "cp", "read", "edit", "write", "diff", "restart", "reboot", "bios", "boot", "switch", "wait",
+  "gpu", "disk", "du", "which", "ps", "ports", "paths", "kill", "status", "top", "logs", "svc", "shot", "remote", "cu", "mcp", "browse", "run", "deploy", "tools", "skills", "proxy", "doctor", "hostkey", "find", "session", "drop", "completion", "ssh", "help",
 ];
 /** Emit a bash/zsh completion script with this config's hosts/groups/recipes/
  *  services baked in. Source it: `eval "$(fleet completion zsh)"`. */
@@ -805,7 +1045,7 @@ _fleet() {
     run) compadd -- "\${recipes[@]}";;
     skills) compadd -- "\${skillsets[@]}" "\${sels[@]}";;
     ${svcCmds.split(" ").join("|")}) compadd -- "\${sels[@]}" "\${svcs[@]}";;
-    boot|switch|wait|exec|spawn|watch|cp|edit|diff|reboot|bios|top|shot|webcam|cu|ssh|doctor|status|deploy|proxy|ports|config) compadd -- "\${sels[@]}";;
+    boot|switch|wait|exec|spawn|watch|cp|read|edit|write|diff|reboot|bios|top|shot|webcam|cu|ssh|doctor|status|deploy|proxy|ports|config) compadd -- "\${sels[@]}";;
   esac
 }
 compdef _fleet fleet`;
@@ -830,7 +1070,7 @@ _fleet() {
     run) _fleet_matches "$cur" "\${recipes[@]}";;
     skills) _fleet_matches "$cur" "\${skillsets[@]}" "\${sels[@]}";;
     ${svcCmds.split(" ").join("|")}) _fleet_matches "$cur" "\${sels[@]}" "\${svcs[@]}";;
-    boot|switch|wait|exec|spawn|watch|cp|edit|diff|reboot|bios|top|shot|webcam|cu|ssh|doctor|status|deploy|proxy|ports|config) _fleet_matches "$cur" "\${sels[@]}";;
+    boot|switch|wait|exec|spawn|watch|cp|read|edit|write|diff|reboot|bios|top|shot|webcam|cu|ssh|doctor|status|deploy|proxy|ports|config) _fleet_matches "$cur" "\${sels[@]}";;
   esac
 }
 complete -F _fleet fleet`;
@@ -841,8 +1081,10 @@ const PROXY_LEADING_VALUES: Record<string, readonly string[]> = {
   exec: ["--cwd", "--timeout", "--script", "--interp"],
   spawn: ["--cwd", "--label"],
   watch: ["-n", "--interval", "--until", "--timeout"],
-  jobs: ["-n", "--lines", "--until", "--timeout", "--include", "--exclude"],
-  edit: ["--old", "--new", "--old-file", "--new-file", "--edits"],
+  jobs: ["-n", "--lines", "--tail", "--until", "--timeout", "--include", "--exclude"],
+  read: ["--lines"],
+  edit: ["--old", "--new", "--old-file", "--new-file", "--edits", "--anchor", "--lines"],
+  write: ["--anchor", "--content", "--content-file"],
   diff: ["-U"],
   logs: ["-n", "--unit", "--type"],
   restart: ["--unit", "--type"],
@@ -851,7 +1093,8 @@ const PROXY_LEADING_VALUES: Record<string, readonly string[]> = {
   kill: ["--grace"],
   shot: ["--grid-step", "--out", "-o", "--output", "--monitor", "--region"],
   cu: ["--grid-step", "--grid-minor", "--for", "--probe", "--space", "--button", "--count", "--settle",
-    "--out", "--element", "--label", "--role", "--nth", "--region", "--region-at", "--kind"],
+    "--out", "--element", "--label", "--role", "--nth", "--region", "--region-at", "--kind", "--context",
+    "--exe", "--deadline-ms", "--text"],
   switch: ["--to", "--timeout"],
   reboot: ["--timeout"],
   wait: ["--port", "--http", "--status", "--boot", "--timeout", "--interval"],
@@ -864,7 +1107,7 @@ const PROXY_LEADING_VALUES: Record<string, readonly string[]> = {
  * parsing remote payloads. Keep this boundary aligned with exec flag hoisting. */
 export function fleetJsonCommand(command: string | undefined, args: string[]): string | undefined {
   const canonical = command === "job" ? "jobs" : command === "service" ? "svc" : command === "push" || command === "pull" ? "cp" : command;
-  if (!canonical || !["exec", "spawn", "jobs", "cp", "edit", "tools", "skills", "restart", "logs", "svc", "webcam", "config"].includes(canonical)) return undefined;
+  if (!canonical || !["exec", "spawn", "jobs", "cp", "edit", "write", "tools", "skills", "restart", "logs", "svc", "webcam", "config"].includes(canonical)) return undefined;
   const values = new Set([...(PROXY_LEADING_VALUES[canonical] ?? []), "--proxy"]);
   const payload = canonical === "exec" || canonical === "spawn";
   const bools = new Set(canonical === "exec"
@@ -1192,18 +1435,18 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       const results = await spawnJob(cfg, await routeSelector(cfg, sel!), keepsArgvBoundaries(pos) ? pos : cmd, { cwd, label, wsl, elevated, fresh: flags["--fresh"] === true });
       if (json) { console.log(JSON.stringify(results, null, 2)); return results.some((r) => !r.ok) ? 1 : 0; }
       for (const r of results) {
-        if (r.ok) console.log(`${A.g("●")} ${A.b(r.host)} ${A.d("job")} ${A.c(r.id!)} ${A.d("· pid " + r.pid)}  ${A.d("fleet jobs tail " + r.host + ":" + r.id)}`);
-        else console.error(`${A.r("●")} ${A.b(r.host + ":" + r.id)} ${A.y(r.error ?? "spawn failed")}\nInspect with fleet jobs log ${r.host}:${r.id} before retrying.`);
+        if (r.ok) console.log(`${A.g("●")} ${A.b(r.host)} ${A.d("job")} ${A.c(r.id!)} ${A.d("· pid " + r.pid)}  ${A.d("fleet jobs tail " + r.address)}`);
+        else console.error(`${A.r("●")} ${A.b(r.host + ":" + r.id)} ${A.y(r.error ?? "spawn failed")}\nInspect with fleet jobs log ${r.address} before retrying.`);
       }
       return results.some((r) => !r.ok) ? 1 : 0;
     }
 
     case "jobs": {
       // Normalize only owned aliases, then validate before resolving any host.
-      const parsed = parseFlags(rest, ["--json", "-f", "--follow", "--all"], ["-n", "--lines", "--until", "--timeout", "--include", "--exclude"]);
+      const parsed = parseFlags(rest, ["--json", "-f", "--follow", "--all"], ["-n", "--lines", "--tail", "--until", "--timeout", "--include", "--exclude"]);
       rest = parsed.rest;
       const flags = parsed.flags;
-      for (const [alias, canonical] of [["--lines", "-n"], ["--follow", "-f"]] as const) {
+      for (const [alias, canonical] of [["--lines", "-n"], ["--tail", "-n"], ["--follow", "-f"]] as const) {
         if (flags[alias] === undefined) continue;
         if (flags[canonical] !== undefined) die(`duplicate option: ${canonical} and ${alias}`);
         flags[canonical] = flags[alias]!;
@@ -1212,7 +1455,7 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       const json = flags["--json"] === true;
       const verb = rest[0];
       const allowed: Record<string, string[]> = {
-        list: ["--json"], log: ["--json"], tail: ["--json", "-n", "-f", "--include", "--exclude"],
+        list: ["--json"], log: ["--json", "-n"], tail: ["--json", "-n", "-f", "--include", "--exclude"],
         kill: ["--json"], rm: ["--json"], wait: ["--json", "--until", "--timeout"], prune: ["--json", "--all"],
       };
       const action = verb && Object.hasOwn(allowed, verb) ? verb : "list";
@@ -1222,9 +1465,12 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       if (verb && ADDRESSED.has(verb)) {
         rest.shift();
         if (rest.length < 1 || rest.length > 2 || (rest[0]!.includes(":") && rest.length > 1))
-          die(`usage: fleet jobs ${verb} <host:id> (or <host> <id>); try fleet jobs ${verb} --help`);
+          die(`usage: fleet jobs ${verb} <host:id> (or <host> <id>, or fleet://<host>/job/<id>); try fleet jobs ${verb} --help`);
         if (verb === "log") {
-          const { host, output } = await jobLog(cfg, rest[0] ?? die("usage: fleet jobs log <host:id>"), rest[1]);
+          // `jobs log --tail N` (also -n/--lines) is the guess agents make for a bounded log.
+          const a = rest[0] ?? die("usage: fleet jobs log <host:id> [--tail N]");
+          const { host, output } = flags["-n"] === undefined
+            ? await jobLog(cfg, a, rest[1]) : await jobTail(cfg, a, rest[1], numFlag(flags, "-n", 40));
           if (json) console.log(JSON.stringify({ host, output }, null, 2));
           else process.stdout.write(output.endsWith("\n") || !output ? output : output + "\n");
           return 0;
@@ -1273,7 +1519,7 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
           if (json) { console.log(JSON.stringify(r, null, 2)); return exitCode; }
           const tag = r.outcome === "matched" ? A.g("● matched") : r.outcome === "exited"
             ? (r.code === 0 ? A.g("● exit 0") : A.r("● exit " + r.code)) : A.y("○ " + r.outcome);
-          console.log(`${tag} ${A.b(r.host + ":" + r.id)} ${A.d(`(${Math.round(r.elapsedMs / 1000)}s)`)}`);
+          console.log(`${tag} ${A.b(r.host + ":" + r.id)} ${A.d(`(${Math.round(r.elapsedMs / 1000)}s)`)}  ${A.d(r.address)}`);
           if (r.detail) console.log(r.detail);
           return exitCode;
         }
@@ -1302,7 +1548,7 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       const dot = (s: JobRow["status"]) => s === "starting" ? A.y("○") : s === "running" ? A.g("●") : s === "exited" ? A.d("○") : A.r("✗");
       const ago = (t: number | null) => t == null ? "" : `${Math.max(0, Math.round((Date.now() / 1000 - t) / 60))}m`;
       for (const r of rows)
-        console.log(`${dot(r.status)} ${A.b((r.host + ":" + r.id).padEnd(22))} ${A.d(r.status.padEnd(8))} ${A.d((r.status === "exited" ? "exit " + r.code : ago(r.started)).padEnd(8))} ${A.d("pid " + (r.pid ?? "—")).padEnd(14)} ${r.cmd}`);
+        console.log(`${dot(r.status)} ${A.b((r.host + ":" + r.id).padEnd(22))} ${A.d(r.status.padEnd(8))} ${A.d((r.status === "exited" ? "exit " + r.code : ago(r.started)).padEnd(8))} ${A.d("pid " + (r.pid ?? "—")).padEnd(14)} ${A.d(r.address)}  ${r.cmd}`);
       return listErrors.length ? 1 : 0;
     }
 
@@ -1378,17 +1624,50 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       }
     }
 
+    case "read": {
+      // Like diff: --json failures emit {ok:false, error}; host messages never quote file content.
+      let flags: Record<string, string | true>, pos: string[];
+      const usage = "usage: fleet read [--lines N[-M]|N-] [--raw] [--sudo] [--wsl] [--json] <sel>:<path>";
+      const json = rest.includes("--json");
+      const fail = (message: string) => {
+        if (json) console.log(JSON.stringify({ ok: false, error: message }));
+        else console.error(A.r("✗ " + message));
+        return 1;
+      };
+      try {
+        ({ flags, rest: pos } = parseFlags(rest, ["--json", "--raw", "--wsl", "--sudo"], ["--lines"]));
+        const raw = flags["--raw"] === true;
+        if (raw && flags["--json"] === true) return fail("choose either --raw or --json");
+        if (pos.length !== 1) return fail(usage);
+        const spec = parseRemoteSpec(cfg, pos[0]!);
+        if (!spec) return fail(`fleet read needs a <sel>:<path> target (got '${pos[0]}')`);
+        const range = flags["--lines"] === undefined ? {} : parseLineRange(flags["--lines"] as string, "--lines", true);
+        const r = await readRemoteText(cfg, await routeSelector(cfg, spec.sel), spec.path,
+          { ...range, wsl: flags["--wsl"] === true, sudo: flags["--sudo"] === true, ...(raw ? { maxLines: Infinity } : {}) });
+        if (json) { console.log(JSON.stringify(r, null, 2)); return 0; }
+        if (raw) { process.stdout.write(r.text); return 0; }
+        const [head, ...rows] = formatRead(r).split("\n");
+        console.log(A.b(head!));
+        for (const row of rows)
+          console.log(row.startsWith("… ") ? A.d(row) : row.replace(/^( *\d+)\t/, (_, n: string) => A.d(n) + "\t"));
+        return 0;
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
+      }
+    }
+
     case "edit": {
       // Unlike exec there is no free-form remote command here, so flags are safe
       // to accept anywhere — `fleet edit host:/path --old X --new Y` reads best.
       const { flags, rest: pos } = parseFlags(rest,
         ["--json", "--wsl", "--all", "--dry-run", "--sudo", "--escapes"],
-        ["--old", "--new", "--old-file", "--new-file", "--edits"], false, ["--new"], ["--old", "--new"]);
+        ["--old", "--new", "--old-file", "--new-file", "--edits", "--anchor", "--lines"], false, ["--new"], ["--old", "--new"]);
       const json = flags["--json"] === true;
       const wsl = flags["--wsl"] === true;
       const all = flags["--all"] === true;
       const dryRun = flags["--dry-run"] === true;
       const sudo = flags["--sudo"] === true;
+      const anchor = flags["--anchor"] as string | undefined;
       // Multi-line text is easiest from a file or stdin: the shell never gets a
       // chance to keep `\n` literal. --old/--new stay byte-exact (JSON values hold
       // a literal `\n`) unless --escapes asks for \n, \t and \\ to be interpreted.
@@ -1403,20 +1682,28 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         }
         return src === "-" ? await Bun.stdin.text() : await readFile(src, "utf8");
       };
-      const usage = "usage: fleet edit [--all] [--dry-run] [--sudo] [--wsl] [--json] [--escapes] <sel>:<path> --old <str>|--old-file <file|-> [--new <str>|--new-file <file|->]\n"
-        + "       fleet edit [--dry-run] [--sudo] [--wsl] [--json] <sel>:<path> --edits <file|->";
+      const usage = "usage: fleet edit [--anchor A] [--all] [--dry-run] [--sudo] [--wsl] [--json] [--escapes] <sel>:<path> --old <str>|--old-file <file|-> [--new <str>|--new-file <file|->]\n"
+        + "       fleet edit --anchor A [--dry-run] [--sudo] [--wsl] [--json] [--escapes] <sel>:<path> --lines N[-M] [--new <str>|--new-file <file|->]\n"
+        + "       fleet edit [--anchor A] [--dry-run] [--sudo] [--wsl] [--json] <sel>:<path> --edits <file|->";
       const [target] = pos;
       if (!target || pos.length !== 1) die(usage);
       for (const [inline, file] of [["--old", "--old-file"], ["--new", "--new-file"]] as const)
         if (flags[inline] !== undefined && flags[file] !== undefined)
           die(`fleet edit: pass ${inline} or ${file}, not both`);
-      let edits: EditSpec[];
+      let edits: EditSpec[] | LineEdit[];
       if (flags["--edits"] !== undefined) {
-        const clash = ["--old", "--new", "--old-file", "--new-file", "--all"].filter((f) => flags[f] !== undefined);
-        if (clash.length) die(`fleet edit: --edits replaces ${clash.join(", ")}; put old, new and all inside each edit`);
+        const clash = ["--old", "--new", "--old-file", "--new-file", "--all", "--lines"].filter((f) => flags[f] !== undefined);
+        if (clash.length) die(`fleet edit: --edits replaces ${clash.join(", ")}; put old, new and all (or lines and new) inside each edit`);
         if (flags["--escapes"]) die("fleet edit: --escapes applies to --old/--new; JSON strings in --edits already decode \\n");
         const src = flags["--edits"] as string;
         edits = parseEditList(src === "-" ? await Bun.stdin.text() : await readFile(src, "utf8"), src === "-" ? "stdin" : src);
+      } else if (flags["--lines"] !== undefined) {
+        const clash = ["--old", "--old-file", "--all"].filter((f) => flags[f] !== undefined);
+        if (clash.length) die(`fleet edit: --lines replaces whole lines and cannot be combined with ${clash.join(", ")}`);
+        let range: { from: number; to?: number };
+        try { range = parseLineRange(flags["--lines"] as string, "--lines"); }
+        catch (e) { die((e as Error).message); }
+        edits = [{ from: range.from, to: range.to!, new: (await fromFile("--new-file", "--new")) ?? "" }];
       } else {
         if (flags["--old-file"] === "-" && flags["--new-file"] === "-") die("fleet edit: only one of --old-file/--new-file can read stdin");
         const old = await fromFile("--old-file", "--old");
@@ -1427,15 +1714,44 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       const spec = parseRemoteSpec(cfg, target!);
       if (!spec) die(`fleet edit needs a <sel>:<path> target (got '${target}')`);
       const results = await editRemoteFile(
-        cfg, await routeSelector(cfg, spec!.sel), spec!.path, edits, { wsl, dryRun, sudo });
+        cfg, await routeSelector(cfg, spec!.sel), spec!.path, edits, { wsl, dryRun, sudo, anchor });
       if (json) { console.log(JSON.stringify(results, null, 2)); return results.some((r) => !r.ok) ? 1 : 0; }
       for (const r of results) {
         if (!r.ok) { console.log(`${A.r("●")} ${A.b(r.host)} ${A.d(r.path)}  ${A.y(r.error ?? "edit failed")}`); continue; }
         const what = `${r.replacements} replacement${r.replacements === 1 ? "" : "s"}`
           + (r.lineEndings ? A.d(` · newlines written as ${r.lineEndings.toUpperCase()} to match the file`) : "")
+          + (r.anchor ? A.d(` · anchor ${r.anchor}`) : "")
           + (dryRun ? A.y(" (dry run — nothing written)") : "");
         console.log(`${A.g("●")} ${A.b(r.host)} ${A.d(r.path)}  ${what}`);
         // always show what landed: a remote edit is the case you can least easily eyeball afterwards
+        for (const line of r.diff.split("\n").filter(Boolean))
+          console.log("  " + (line.startsWith("-") ? A.r(line) : line.startsWith("+") ? A.g(line) : A.d(line)));
+      }
+      return results.some((r) => !r.ok) ? 1 : 0;
+    }
+
+    case "write": {
+      const { flags, rest: pos } = parseFlags(rest,
+        ["--json", "--wsl", "--sudo"], ["--anchor", "--content", "--content-file"], false, ["--content"], ["--content"]);
+      const usage = "usage: fleet write [--anchor A] [--sudo] [--wsl] [--json] <sel>:<path> --content <str>|--content-file <file|->";
+      const [target] = pos;
+      if (!target || pos.length !== 1) die(usage);
+      if ((flags["--content"] === undefined) === (flags["--content-file"] === undefined))
+        die("fleet write: pass exactly one of --content or --content-file");
+      const src = flags["--content-file"] as string | undefined;
+      const text = src === undefined ? flags["--content"] as string : src === "-" ? await Bun.stdin.text() : await readFile(src, "utf8");
+      const spec = parseRemoteSpec(cfg, target!);
+      if (!spec) die(`fleet write needs a <sel>:<path> target (got '${target}')`);
+      const results = await writeRemoteText(cfg, await routeSelector(cfg, spec!.sel), spec!.path, text, {
+        anchor: flags["--anchor"] as string | undefined, wsl: flags["--wsl"] === true, sudo: flags["--sudo"] === true,
+      });
+      if (flags["--json"] === true) { console.log(JSON.stringify(results, null, 2)); return results.some((r) => !r.ok) ? 1 : 0; }
+      for (const r of results) {
+        if (!r.ok) { console.log(`${A.r("●")} ${A.b(r.host)} ${A.d(r.path)}  ${A.y(r.error ?? "write failed")}`); continue; }
+        const what = `${r.created ? "created" : r.diff ? "replaced" : "unchanged"} · ${r.bytes} bytes`
+          + (r.lineEndings ? A.d(` · newlines written as ${r.lineEndings.toUpperCase()} to match the file`) : "")
+          + A.d(` · anchor ${r.anchor}`);
+        console.log(`${A.g("●")} ${A.b(r.host)} ${A.d(r.path)}  ${what}`);
         for (const line of r.diff.split("\n").filter(Boolean))
           console.log("  " + (line.startsWith("-") ? A.r(line) : line.startsWith("+") ? A.g(line) : A.d(line)));
       }
@@ -1549,9 +1865,12 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       if (pos.length > 1) die("usage: fleet disk [<sel>] [--json]");
       const json = flags["--json"] === true;
       const sel = pos[0] ?? "all";
-      const rows = await diskRows(cfg, await routeSelector(cfg, sel));
-      if (!rows.length) die(`no volumes reported by ${sel}`);
-      if (json) { console.log(JSON.stringify(rows, null, 2)); return 0; }
+      const { rows, failed } = await diskRows(cfg, await routeSelector(cfg, sel));
+      for (const f of failed) console.error(`${A.r("✗")} ${A.b(f.host)}: ${f.reason}`);
+      // A named selector fails on any missing host; the implicit `all` only when nothing answered.
+      const status = failed.length && (pos[0] !== undefined || !rows.length) ? 1 : 0;
+      if (json) { console.log(JSON.stringify(rows, null, 2)); return status; }
+      if (!rows.length) return 1;
       const w = Math.max(...rows.map((r) => r.mount.length));
       let last = "";
       for (const r of rows) {
@@ -1561,7 +1880,7 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         const size = A.d(`${r.free_gb.toFixed(1)}g free of ${r.total_gb.toFixed(0)}g`);
         console.log(`${head} ${A.c(r.mount.padEnd(w))} ${bar} used  ${size}${r.label ? "  " + A.d(r.label) : ""}`);
       }
-      return 0;
+      return status;
     }
 
     case "du": {
@@ -1610,8 +1929,9 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
     }
 
     case "ps": {
-      const { flags, rest: pos } = parseFlags(rest, ["--json", "--full", "--cmdline"], ["--sort", "-n"]);
-      if (pos.length < 1 || pos.length > 2) die("usage: fleet ps <sel> [FILTER] [--sort cpu|mem] [-n N] [--full] [--json]");
+      // FILTER always ignores case; -i/--ignore-case is accepted for grep/pgrep habits.
+      const { flags, rest: pos } = parseFlags(rest, ["--json", "-i", "--ignore-case", "--full", "--cmdline"], ["--sort", "-n"]);
+      if (pos.length < 1 || pos.length > 2) die("usage: fleet ps <sel> [FILTER] [--sort cpu|mem] [-n N] [--full] [--json]  (FILTER already ignores case)");
       const [sel, filter] = pos as [string, string | undefined];
       const sort = flags["--sort"] as "cpu" | "mem" | undefined;
       const n = flags["-n"] === undefined ? (filter ? undefined : 20) : Number(flags["-n"]);
@@ -1651,6 +1971,33 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         }
       }
       return lists.some((l) => !l.ok) ? 1 : 0;
+    }
+
+    case "paths": {
+      const { flags, rest: pos } = parseFlags(rest, ["--json", "--no-ping"], ["--timeout"]);
+      if (pos.length) die("usage: fleet paths [--no-ping] [--timeout S] [--json]");
+      const timeoutS = numFlag(flags, "--timeout", 3);
+      let report;
+      try { report = await tailscalePaths(cfg, { ping: flags["--no-ping"] !== true, timeoutS }); }
+      catch (e) { die((e as Error).message); }
+      const status = report.rows.some((r) => r.flag) ? 1 : 0;
+      if (flags["--json"] === true) { console.log(JSON.stringify(report, null, 2)); return status; }
+      const { self, rows } = report;
+      console.log(`${A.b(self.name)} ${A.d(`· router WAN ${report.router_wan.join(", ") || "—"} · public ${report.public_ip.join(", ") || "—"} · ${rows.length} online, ${report.offline} offline`)}`);
+      const paint: Record<PathKind, (s: string) => string> = { lan: A.g, hairpin: A.y, public: A.c, derp: A.r, "peer-relay": A.r, unknown: A.d };
+      const cells = rows.map((r) => [r.name, r.fleet.join(",") || "—", r.os, r.kind, r.via || r.error || "—",
+        r.latency_ms === undefined ? "—" : `${Math.round(r.latency_ms)}ms`, r.source === "none" ? "—" : r.source]);
+      const head = ["peer", "fleet", "os", "path", "via", "rtt", "from"];
+      const w = head.map((h, i) => Math.max(h.length, ...cells.map((c) => c[i]!.length)));
+      console.log(A.d(head.map((h, i) => h.padEnd(w[i]!)).join("  ").trimEnd()));
+      rows.forEach((r, n) => {
+        const c = cells[n]!.map((s, i) => s.padEnd(w[i]!));
+        const from = r.flag ? c[6]! : c[6]!.trimEnd();
+        console.log([A.b(c[0]!), A.d(c[1]!), c[2], paint[r.kind](c[3]!), r.error && !r.via ? A.d(c[4]!) : c[4], A.d(c[5]!), A.d(from)].join("  ")
+          + (r.flag ? "  " + A.y(`▲ ${r.flag}`) : ""));
+      });
+      if (report.hint) console.log(A.y("▲ ") + report.hint);
+      return status;
     }
 
     case "kill": {
@@ -1882,6 +2229,12 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
     }
 
     case "cu": case "computer": {
+      // Keep literal operands out of both the shared and per-verb option parsers.
+      const separator = rest.indexOf("--");
+      const literal = separator < 0 ? undefined : rest.splice(separator);
+      // Which numeric flags were written, kept apart from their parsed values:
+      // `--count 1` equals the default but is still a flag the verb may refuse.
+      const numericGiven = new Set(["--count", "--settle", "--grid-step", "--grid-minor"].filter((f) => rest.includes(f)));
       const noOpen = pullFlag(rest, "--no-open");
       const grid = pullFlag(rest, "--grid");
       const gridStepFlag = numVal(rest, "--grid-step", 0);   // 0: absent; a given value is ≥ 1
@@ -1906,7 +2259,12 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       const regionText = pullVal(rest, "--region");
       const regionAt = pullVal(rest, "--region-at");
       const regionKind = pullVal(rest, "--kind");
+      const diffTree = pullFlag(rest, "--diff");
+      const contextEq = rest.findIndex((a) => a.startsWith("--context="));
+      const contextArg = contextEq >= 0 ? rest.splice(contextEq, 1)[0]!.slice("--context=".length) : pullVal(rest, "--context");
+      const submit = pullFlag(rest, "--submit");
       const sel = rest.shift();
+      if (literal && ["install", "revive", "watch", "record", "daemon"].includes(rest[0] ?? "")) rest.push(...literal);
       if (!sel) die("usage: fleet cu <host> <cua-driver args…> [--out f.png] [--grid]  |  fleet cu <sel> install");
       // Installer pin options belong to `install` alone; anywhere else they are
       // cua-driver arguments. Checked before the selector is routed.
@@ -1922,6 +2280,8 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       // revive runs precisely when SSH to the phone is down, so none of them
       // probes the route first.
       if (["revive", "watch", "record"].includes(rest[0] ?? "")) {
+        if (diffTree || contextArg !== undefined || submit)
+          die("--diff, --context, and --submit do not apply to Android watch/record/revive");
         const names = cfg.routes?.[sel]?.prefer ?? [sel];
         const hosts = names.map((n) => cfg.hosts[n]).filter((h): h is NonNullable<typeof h> => !!h?.android);
         if (!hosts.length) die(`${sel} is not an Android host or a route of Android hosts`);
@@ -1973,12 +2333,30 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         die((error instanceof Error ? error.message : String(error))
           + (phone ? `\nif Termux's SSH server died, try: fleet cu ${sel} revive` : ""));
       }
-      assertFeature(resolveHosts(cfg, target), "cu", cfg);
+      const desktops = resolveHosts(cfg, target);
+      assertFeature(desktops, "cu", cfg);
+      const winhand = desktops[0]?.cuBackend === "winhand";
+      if (desktops.some(h => (h.cuBackend === "winhand") !== winhand))
+        die("mixed cuBackend selector: run separate commands for winhand and cua hosts");
       const gridStep = gridStepFlag || (captureSetting(cfg.hosts[target], "gridStep") ?? 100);
+      // Every cu flag that was given, so a verb can refuse the ones that do not apply to it.
+      const given = Object.fromEntries(([
+        ["--element", elementToken], ["--label", elementLabel], ["--role", elementRole], ["--nth", elementNth],
+        ["--region", regionText], ["--region-at", regionAt], ["--kind", regionKind], ["--out", out], ["--for", forApp],
+        ["--probe", probeArg], ["--space", spaceArg], ["--button", button], ["--context", contextArg],
+        ["--count", numericGiven.has("--count") ? String(clickCount) : undefined], ["--settle", numericGiven.has("--settle") ? String(settle) : undefined],
+        ["--grid-step", numericGiven.has("--grid-step") ? String(gridStepFlag) : undefined], ["--grid-minor", numericGiven.has("--grid-minor") ? String(gridMinor) : undefined],
+        ["--grid", grid], ["--no-cross-labels", noCross], ["--no-composite", noComposite], ["--full", full], ["--brief", brief],
+        ["--foreground", foreground], ["--shot", wantShot], ["--diff", diffTree], ["--submit", submit],
+      ] as [string, string | boolean | undefined][]).filter((e): e is [string, string | true] => e[1] !== undefined && e[1] !== false));
+      if (rest[0] !== "daemon" && winhand)
+        return cuWinCommand(cfg, target, rest, given, { noOpen, gridStep, gridMinor, noCross, literal: literal?.slice(1) });
+      if (literal && rest[0] !== "daemon" && rest[0] !== "install") rest.push(...literal);
       if (rest[0] === "task") {
         const stray = [["--element", elementToken], ["--label", elementLabel], ["--role", elementRole], ["--nth", elementNth],
           ["--region", regionText], ["--region-at", regionAt], ["--kind", regionKind], ["--out", out], ["--shot", wantShot || undefined],
-          ["--grid", grid || undefined], ["--space", spaceArg], ["--button", button], ["--probe", probeArg]]
+          ["--grid", grid || undefined], ["--space", spaceArg], ["--button", button], ["--probe", probeArg],
+          ["--diff", diffTree || undefined], ["--context", contextArg], ["--submit", submit || undefined]]
           .filter(([, v]) => v !== undefined).map(([f]) => f);
         if (stray.length) die(`${stray.join(", ")} ${stray.length === 1 ? "does" : "do"} not apply to task; Jev picks the controls`);
         return cuTaskCommand(cfg, target, sel, rest, { settle, foreground, android: isAndroidHost(cfg, target) });
@@ -1987,7 +2365,8 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         const desktopOnly = [["--space", spaceArg], ["--button", button], ["--probe", probeArg], ["--element", elementToken],
           ["--region", regionText], ["--region-at", regionAt], ["--kind", regionKind],
           ["--for", forApp], ["--foreground", foreground || undefined], ["--count", clickCount !== 1 || undefined],
-          ["--no-composite", noComposite || undefined], ["--full", full || undefined], ["--brief", brief || undefined]]
+          ["--no-composite", noComposite || undefined], ["--full", full || undefined], ["--brief", brief || undefined],
+          ["--diff", diffTree || undefined], ["--context", contextArg], ["--submit", submit || undefined]]
           .filter(([, v]) => v !== undefined).map(([f]) => f);
         if (desktopOnly.length) die(`${desktopOnly.join(", ")} ${desktopOnly.length === 1 ? "does" : "do"} not apply to an Android host`);
         return androidCu(cfg, target, sel, rest, {
@@ -2026,16 +2405,75 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         if (!await overlayGrid(p, opts)) console.error(A.y("grid overlay skipped (need python3 + Pillow)"));
       };
       const verb = rest[0];
+      if ((diffTree || contextArg !== undefined) && verb !== "elements")
+        die("--diff and --context apply only to fleet cu <host> elements");
+      if (submit && verb !== "set")
+        die("--submit applies only to fleet cu <host> set");
 
       if (verb === "install") {
         const pin = installPin!;
-        console.log(A.d(`◎ installing cua-driver ${pin.driverVersion} on ${target} from ${CUA_INSTALLER.repo}@${pin.ref} (installer sha256 ${pin.sha256.slice(0, 12)}) …`));
+        console.log(A.d(`◎ installing cua-driver release ${pin.driverVersion} on ${target}; installer source ${CUA_INSTALLER.repo}@${pin.ref} (sha256 ${pin.sha256.slice(0, 12)}) …`));
         const actions = await cuInstall(cfg, target, { ref: pin.ref, sha256: pin.sha256 });
         actions.forEach((a) => printResult(a.result));
         const failed = actions.filter((a) => !a.result.ok);
         if (actions.length > 1)
           console.log(A.d(`${actions.length - failed.length}/${actions.length} host(s) installed`));
         return failed.length ? 1 : 0;
+      }
+      if (verb === "daemon") {
+        const json = pullFlag(rest, "--json");
+        const exe = pullVal(rest, "--exe");
+        const deadlineArg = pullVal(rest, "--deadline-ms");
+        const action = rest[1] ?? "status";
+        const strayDaemon = Object.keys(given).filter((f) => f !== "--out");
+        if (noOpen && (action !== "call" || !out)) strayDaemon.push("--no-open");
+        if (exe !== undefined && action !== "install") die("--exe applies only to daemon install");
+        if (strayDaemon.length) die(`${strayDaemon.join(", ")} ${strayDaemon.length === 1 ? "does" : "do"} not apply to daemon`);
+        const usage = "usage: fleet cu <sel> daemon [status] | daemon install [--exe PATH] | daemon restart | daemon remove"
+          + " | daemon call <json|-> [--out FILE] [--deadline-ms N] [--json]";
+        if (action === "call") {
+          if (rest.length !== 3) die(usage);
+          if (deadlineArg !== undefined && (!/^\d+$/.test(deadlineArg) || Number(deadlineArg) < 1 || Number(deadlineArg) > 600_000))
+            die(`--deadline-ms must be an integer from 1 to 600000 (got '${deadlineArg}')`);
+          const opJson = rest[2] === "-" ? await new Response(Bun.stdin.stream()).text() : rest[2]!;
+          let r;
+          try {
+            r = await cuDaemonCall(cfg, target, opJson,
+              { deadlineMs: deadlineArg === undefined ? undefined : Number(deadlineArg), wantBody: out !== undefined });
+          } catch (error) { die(error instanceof Error ? error.message : String(error)); }
+          if (out !== undefined && r.body) await writePrivateFile(out, r.body);
+          if (json) {
+            console.log(JSON.stringify({ host: r.host, code: r.result.code, reply: r.reply ?? null,
+              body: out !== undefined && r.body ? out : null, stderr: r.result.stderr.trim() || null }));
+            return r.result.code;
+          }
+          if (r.result.stdout.trim()) console.log(r.result.stdout.trim());
+          if (r.result.stderr.trim()) console.error(r.result.stderr.trim());
+          if (out !== undefined) {
+            if (r.body) { console.log(A.d(`body → ${out} (${r.body.length} bytes)`)); openImg(out); }
+            else if (r.result.ok) console.error(A.y("the reply carried no binary body; nothing written to --out"));
+          }
+          return r.result.code;
+        }
+        if (rest.length > 2 || !["status", "install", "restart", "remove"].includes(action)) die(usage);
+        if (deadlineArg !== undefined) die("--deadline-ms applies only to daemon call");
+        if (out !== undefined) die("--out applies only to daemon call");
+        if (action === "install" && !json) console.log(A.d(`◎ installing winhand on ${target} …`));
+        let results;
+        try { results = await cuDaemon(cfg, target, action as CuDaemonAction, { exe }); }
+        catch (error) { die(error instanceof Error ? error.message : String(error)); }
+        if (json) {
+          console.log(JSON.stringify(results.map((r) => ({ host: r.host, action: r.action, ok: r.result.ok, code: r.result.code,
+            status: r.status ?? null, stderr: r.result.stderr.trim() || null }))));
+          return results.every((r) => r.result.ok) ? 0 : 1;
+        }
+        for (const r of results) {
+          if (r.status) {
+            console.log(`${r.result.ok ? A.g("●") : A.r("✗")} ${A.b(r.host)} ${describeCuDaemonStatus(r.status)}`);
+            if (!r.result.ok && r.result.stderr.trim()) console.error(A.r(r.result.stderr.trim()));
+          } else printResult(r.result);
+        }
+        return results.every((r) => r.result.ok) ? 0 : 1;
       }
       if (verb === "perception") {
         const json = pullFlag(rest, "--json");
@@ -2189,7 +2627,7 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         const r = await cuOpen(cfg, target, app, url, { waitMs: wait ? Number(wait) : undefined });
         if (json) { console.log(JSON.stringify(r)); return r.result.ok ? 0 : 1; }
         if (!r.result.ok) { printResult(r.result); return 1; }
-        if (!r.window) { console.log(`${A.y("●")} opened ${r.what}; no window appeared yet (fleet cu ${target} windows lists them)`); return 0; }
+        if (!r.window) { console.log(`${A.y("●")} opened ${r.what}; ${r.windowReason} (fleet cu ${target} windows lists them)`); return 0; }
         const w = r.window;
         console.log(`${A.g("●")} opened ${r.what}: ${A.b(w.title || "(untitled)")} ${A.d(`pid ${w.pid} · w${w.window_id} · ${w.width}x${w.height}@${w.x},${w.y}`)}`);
         console.log(A.d(`address it as: fleet cu ${target} elements ${JSON.stringify(r.targetName)}`));
@@ -2200,11 +2638,39 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         const max = pullVal(rest, "--max");
         const task = pullVal(rest, "--task");
         const q = rest[1];
-        if (!q || rest.length > 3) die("usage: fleet cu <host> elements <target> [filter] [--role R] [--max N] [--task TEXT] [--json]");
+        if (!q || rest.length > 3)
+          die("usage: fleet cu <host> elements <target> [filter] [--role R] [--max N] [--context 0..6] [--diff] [--task TEXT] [--json]");
         if (max !== undefined && (!/^\d+$/.test(max) || Number(max) < 1)) die(`--max must be a positive integer (got '${max}')`);
-        const r = await cuElements(cfg, target, q, { filter: rest[2] ?? elementLabel, maxElements: max ? Number(max) : undefined });
+        if (task && (diffTree || contextArg !== undefined))
+          die("--diff and --context cannot be combined with --task");
+        const filterText = rest[2] ?? elementLabel;
+        let context: number | undefined;
+        if (contextArg !== undefined) {
+          if (!/^\d+$/.test(contextArg) || Number(contextArg) > CU_TREE_MAX_CONTEXT)
+            die(`--context must be an integer from 0 to ${CU_TREE_MAX_CONTEXT} (got '${contextArg}')`);
+          if (!filterText && !elementRole)
+            die("--context requires a filter or --role");
+          context = Number(contextArg);
+        }
+        const maxElements = max ? Number(max) : undefined;
+        // With --context we need the full tree so enclosing ancestors exist around matches.
+        const r = await cuElements(cfg, target, q, {
+          filter: context !== undefined ? undefined : filterText,
+          maxElements,
+        });
         if (!r.result.ok) { printResult(r.result); return 1; }
-        let shown = elementRole ? r.elements.filter((e) => sameRole(e.role, elementRole)) : r.elements;
+        const rawPaths = buildParentPaths(r.elements);
+        const pathByElement = new Map(r.elements.map((e, i) => [e, rawPaths[i]!]));
+        let shown = r.elements;
+        let matchCount: number | undefined;
+        if (context !== undefined) {
+          const projected = projectCuElements(shown, { query: filterText, role: elementRole, context });
+          shown = projected.elements;
+          matchCount = projected.matches;
+        } else if (elementRole) {
+          shown = shown.filter((e) => sameRole(e.role, elementRole));
+        }
+        const shownParentPaths = shown.map((e) => pathByElement.get(e) ?? "");
         let focusNote: string | undefined;
         let hiddenCount = 0;
         if (task && r.available) {
@@ -2212,24 +2678,81 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
             { host: resolveHosts(cfg, target)[0], cfg });
           shown = f.elements; focusNote = f.note; hiddenCount = f.hidden.length;
         }
-        if (json) { console.log(JSON.stringify({ ...r, elements: shown, ...(task ? { hidden: hiddenCount, focus: focusNote } : {}) })); return r.available ? 0 : 1; }
+        const cacheScope: CuTreeCacheScope = {
+          host: r.host,
+          pid: r.target.pid,
+          windowId: r.target.window.window_id,
+          filter: filterText ?? "",
+          role: elementRole ?? "",
+          context: context ?? null,
+          maxElements: maxElements ?? null,
+        };
+        const prevSnap = diffTree && r.available ? loadCuTreeSnapshot(cacheScope) : undefined;
+        if (r.available && !task) saveCuTreeSnapshot(cacheScope, r.target.window.title, shown, { parentPaths: shownParentPaths });
+        let diff: CuTreeDiff | undefined;
+        if (diffTree && r.available) {
+          const flatFiltered = context === undefined && Boolean(elementRole || filterText);
+          diff = prevSnap
+            ? diffCuElements(prevSnap.elements, shown, {
+                prevParentPaths: prevSnap.parentPaths,
+                currParentPaths: shownParentPaths,
+                includeAncestors: !flatFiltered,
+              })
+            : {
+                full: true, unchanged: false, elements: shown,
+                added: shown.map((e) => e.index), changed: [], removed: [], removedItems: [],
+                marks: shown.map(() => "added" as const),
+              };
+        }
+        const displayElements = diff && !diff.full ? diff.elements : shown;
+        if (json) {
+          const compactResult = (diff || context !== undefined) ? { ...r.result, stdout: "" } : r.result;
+          console.log(JSON.stringify({
+            ...r,
+            result: compactResult,
+            elements: displayElements,
+            ...(matchCount !== undefined ? { matches: matchCount, context } : {}),
+            ...(diff ? { diff: { full: diff.full, unchanged: diff.unchanged, added: diff.added, changed: diff.changed, removed: diff.removed, removedItems: diff.removedItems } } : {}),
+            ...(task ? { hidden: hiddenCount, focus: focusNote } : {}),
+          }));
+          return r.available ? 0 : 1;
+        }
         const w = r.target.window;
+        const countNote = matchCount !== undefined
+          ? `${matchCount} match(es) · ${shown.length} of ${r.total} element(s) (context ${context})`
+          : `${shown.length} of ${r.total} element(s)`;
         console.log(A.d(`${r.target.name} · pid ${r.target.pid} · w${w.window_id} · ${w.title || "(untitled)"}`
-          + (r.snapshotId ? ` · snapshot ${r.snapshotId}` : "") + ` · ${shown.length} of ${r.total} element(s)`));
+          + (r.snapshotId ? ` · snapshot ${r.snapshotId}` : "") + ` · ${countNote}`));
         if (!r.available) {
           console.error(A.y(r.bounded
             ? `▲ --max ${max} stopped the walk before it reached a control (cua-driver counts every node, containers included) — raise --max or drop it`
             : "▲ the accessibility walk found nothing here — address this window with pixels (shot-window --grid)"));
           return 1;
         }
-        for (const e of shown) {
+        if (diff && !diff.full) {
+          if (diff.unchanged) {
+            console.log(A.d("No change since previous tree."));
+            return 0;
+          }
+          console.log(A.d(`Changed since previous tree (+${diff.added.length} added, ~${diff.changed.length} changed, -${diff.removed.length} removed):`));
+        }
+        for (const [idx, e] of displayElements.entries()) {
           const indent = "  ".repeat(Math.min(6, Math.max(0, (e.depth ?? 0))));
-          console.log(`${A.d((e.token ?? `#${e.index}`).padEnd(13))} ${indent}${A.b(e.role)} ${JSON.stringify(e.label)}`
+          const mark = diff && !diff.full ? diff.marks[idx] : undefined;
+          const prefix = mark === "added" ? A.g("+ ") : mark === "changed" ? A.y("~ ") : mark === "context" ? A.d("  ") : "";
+          const idStr = (e.token ?? `#${e.index}`).padEnd(13);
+          const line = `${A.d(idStr)} ${indent}${mark === "context" ? A.d(e.role) : A.b(e.role)} ${JSON.stringify(e.label)}`
             + (e.value !== undefined && e.value !== null && e.value !== e.label ? A.d(` = ${JSON.stringify(e.value.slice(0, 60))}`) : "")
             + (e.actions.length ? A.g(` [${e.actions.join(",")}]`) : "")
             + (e.enabled === false ? A.y(" disabled") : "")
             + (e.selected ? A.g(" selected") : "")
-            + (e.center ? A.d(` @${e.center.x},${e.center.y}`) : ""));
+            + (e.center ? A.d(` @${e.center.x},${e.center.y}`) : "");
+          console.log(prefix + line);
+        }
+        if (diff && !diff.full && diff.removed.length > 0) {
+          console.log(A.r(`Removed: ${formatIndexRanges(diff.removed)}`));
+        } else if (diff && diff.full) {
+          console.log(A.d("(first snapshot cached; next --diff shows changes only)"));
         }
         if (focusNote) console.log(A.d(`(${focusNote})`));
         return 0;
@@ -2305,9 +2828,8 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         let actions;
         try { actions = JSON.parse(source); }
         catch { die("batch needs a valid JSON array"); }
-        if (foreground && Array.isArray(actions)) actions = actions.map((step) => ({
-          ...step, args: { ...step.args, delivery_mode: "foreground" },
-        }));
+        if (foreground && Array.isArray(actions)) actions = actions.map((step) =>
+          step?.tool === "verify_state" ? step : { ...step, args: { ...step?.args, delivery_mode: "foreground" } });
         const imageOut = wantShot || out ? (out ?? `${autoName(q)}.${await preferredImageExt()}`) : undefined;
         const r = await cuBatch(cfg, target, q, actions, { settleMs: settle, imageOut, space });
         const note = cuBlockerNote(r.target);
@@ -2317,6 +2839,7 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
           console.log(`${r.result.ok ? A.g("●") : A.r("✗")} ${A.b(r.target.name)} · batch effect: ${r.effect}`);
           for (const step of r.actions) {
             console.log(`  ${step.index + 1}. ${step.tool}: ${step.status}${step.code === null ? "" : ` (exit ${step.code})`}`);
+            if (step.refusal) console.error(A.d(`     ${step.refusal}`));
             if (step.driverOutput) console.log(step.driverOutput.split("\n").map((line) => "     " + line).join("\n"));
           }
           if (r.reason) console.log(A.d(r.reason));
@@ -2422,10 +2945,10 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
           payload = { text: rest[2] };
           summary = `type_text ${JSON.stringify(rest[2]!.slice(0, 40))}`;
         } else if (verb === "set") {
-          if (rest.length !== 3 || !element) die("usage: fleet cu <host> set <app> <value> --label TEXT [--role R] [--nth N] | --element TOKEN");
+          if (rest.length !== 3 || !element) die("usage: fleet cu <host> set <app> <value> --label TEXT [--role R] [--nth N] [--submit] | --element TOKEN");
           tool = "set_value";
           payload = { value: rest[2] };
-          summary = `set_value ${JSON.stringify(rest[2]!.slice(0, 40))}`;
+          summary = `set_value ${JSON.stringify(rest[2]!.slice(0, 40))}${submit ? " + Return" : ""}`;
         } else if (verb === "menu") {
           if (rest.length < 3) die("usage: fleet cu <host> menu <app> <item> [item…]   e.g. menu notepad File \"Save As...\"");
           tool = "invoke_menu";
@@ -2442,6 +2965,76 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         }
         if (foreground) payload.delivery_mode = "foreground";
 
+        if (verb === "set" && submit) {
+          const targetHost = resolveHosts(cfg, target)[0]!;
+          if (targetHost.os === "windows" && !element?.token) {
+            const namedLoc = { label: element?.label, role: element?.role, nth: element?.nth };
+            const batchActions: CuBatchAction[] = [
+              { tool: "set_value", args: payload, element: namedLoc },
+              { tool: "press_key", args: { key: "Return", ...(foreground ? { delivery_mode: "foreground" } : {}) }, element: namedLoc },
+            ];
+            const br = await cuBatch(cfg, target, q, batchActions, { settleMs: settle, imageOut: shotPath, space });
+            const submitted = br.actions[1]?.status === "completed";
+            const note = cuBlockerNote(br.target);
+            if (br.localImage) await applyGrid(br.localImage, gridOpts(br.target, note));
+            if (json) { console.log(JSON.stringify({ ...br, submitted })); return br.result.ok ? 0 : 1; }
+            console.log(`${br.result.ok ? A.g("●") : A.r("✗")} ${A.b(br.target.name)} ${A.d(`pid ${br.target.pid} w${br.target.window.window_id}`)} ${A.d("·")} ${summary} ${A.d(`(${br.effect})`)}`);
+            for (const step of br.actions) {
+              console.log(`  ${step.index + 1}. ${step.tool}: ${step.status}${step.code === null ? "" : ` (exit ${step.code})`}`);
+              if (step.refusal) console.error(A.d(`     ${step.refusal}`));
+            }
+            if (br.reason) console.log(A.d(`  ${br.reason}`));
+            if (br.result.stderr) console.error(br.result.stderr);
+            if (note) console.error(A.r(note));
+            if (br.localImage) { console.log(`after → ${br.localImage}`); openImg(br.localImage); }
+            return br.result.ok ? 0 : 1;
+          }
+          const setRes = await cuAct(cfg, target, q, tool, payload,
+            { settleMs: settle, imageOut: undefined, point, space, element, region: regionLoc });
+          let keyRes: CuActResult | undefined;
+          const setOk = setRes.result.ok && !setRes.refusal && !setRes.unconfirmed;
+          if (setOk) {
+            // Pin the exact window_id and re-target the same element so Return never lands in a different window or control.
+            const pinnedWin = String(setRes.target.window.window_id);
+            const keyElement = element?.token ? { ...element } : { label: element?.label, role: element?.role, nth: element?.nth };
+            keyRes = await cuAct(cfg, target, pinnedWin, "press_key",
+              { key: "Return", ...(foreground ? { delivery_mode: "foreground" } : {}) },
+              { settleMs: settle, imageOut: shotPath, space, element: keyElement });
+          }
+          const submitted = Boolean(keyRes && keyRes.result.ok && !keyRes.refusal && !keyRes.unconfirmed);
+          const finalRes = keyRes ?? setRes;
+          const stepSummary = (stepRes: CuActResult, idx: number, stepTool: string) => ({
+            index: idx,
+            tool: stepTool,
+            payload: stepRes.payload,
+            status: stepRes.unconfirmed ? "unconfirmed" : (stepRes.result.ok && !stepRes.refusal ? "completed" : "failed"),
+            code: stepRes.result.code,
+            driverOutput: stepRes.driverOutput,
+            ...(stepRes.refusal ? { refusal: stepRes.refusal } : {}),
+          });
+          const actions = [
+            stepSummary(setRes, 0, "set_value"),
+            keyRes
+              ? stepSummary(keyRes, 1, "press_key")
+              : { index: 1, tool: "press_key", payload: { key: "Return" }, status: "not_run", code: null, driverOutput: "" },
+          ];
+          const note = cuBlockerNote(finalRes.target);
+          if (finalRes.localImage) await applyGrid(finalRes.localImage, gridOpts(finalRes.target, note));
+          if (json) {
+            console.log(JSON.stringify({ ...finalRes, element: setRes.element, valueAfter: setRes.valueAfter, actions, submitted }));
+            return finalRes.result.ok && submitted ? 0 : 1;
+          }
+          console.log(`${submitted ? A.g("●") : A.r("✗")} ${A.b(finalRes.target.name)} ${A.d(`pid ${finalRes.target.pid} w${finalRes.target.window.window_id}`)} ${A.d("·")} ${summary} ${A.d(`(${finalRes.effect})`)}`);
+          for (const step of actions) {
+            console.log(`  ${step.index + 1}. ${step.tool}: ${step.status}${step.code === null ? "" : ` (exit ${step.code})`}`);
+            if ("refusal" in step && step.refusal) console.error(A.d(`     ${step.refusal}`));
+          }
+          if (finalRes.reason) console.log(A.d(`  ${finalRes.reason}`));
+          if (finalRes.result.stderr) console.error(finalRes.result.stderr);
+          if (note) console.error(A.r(note));
+          if (finalRes.localImage) { console.log(`after → ${finalRes.localImage}`); openImg(finalRes.localImage); }
+          return finalRes.result.ok && submitted ? 0 : 1;
+        }
         let r;
         try {
           r = await cuAct(cfg, target, q, tool, payload,
@@ -2464,9 +3057,9 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
             + A.d(` ${r.region.id} @${r.region.center.x},${r.region.center.y} (capture-bound)`);
         if (element)
           summary += r.element ? ` → ${r.element.role} ${JSON.stringify(r.element.label)} ${A.d(r.element.token ?? "")}`
-            : ` → ${A.d(String(r.payload.element_token))}`;
+            : ` → ${A.d(element.label ?? element.role ?? element.token ?? "control")}`;
         // A refusal exits 1, so it leads the line; the pixel effect alone read as a soft pass.
-        const badge = r.refusal ? A.r(`✗ refused (${r.effect})`)
+        const badge = r.unconfirmed ? A.r("✗ unconfirmed") : r.refusal ? A.r(`✗ refused (${r.effect})`)
           : r.effect === "changed" ? A.g("● changed")
           : r.effect === "no_change" ? A.y("○ no_change") : A.d("? indeterminate");
         console.log(`${badge} ${A.b(r.target.name)} ${A.d(`pid ${r.target.pid} w${r.target.window.window_id}`)} `
@@ -2474,6 +3067,7 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
         if (r.reason) console.log(A.d(`  ${r.reason}`));
         if (r.driverOutput) console.log(r.driverOutput.split("\n").map((l) => "  " + l).join("\n"));
         if (r.result.stderr) console.error(A.d(r.result.stderr.split("\n").map((l) => "  " + l).join("\n")));
+        if (r.refusal && !r.result.stderr.includes(r.refusal)) console.error(A.d(`  ${r.refusal}`));
         const note = cuBlockerNote(r.target);
         if (note) console.error(A.r(`▲ ${note}`));
         if (r.localImage) {
@@ -2595,13 +3189,20 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
     }
 
     case "run": {
-      const { rest: pos } = parseFlags(rest, [], []);
+      const { rest: pos } = parseFlags(rest, [], [], true);
       const [name] = pos;
-      if (!name || pos.length !== 1) {
-        // `fleet run <host> <script>` is the commonest wrong guess: say where it lives.
-        const looksLikeScript = pos.some((p) => /\.(sh|bash|py|ps1|js|ts|rb|pl)$/i.test(p) || p.includes("/"));
-        die("usage: fleet run <recipe>" + (looksLikeScript
-          ? "\n  run executes a named recipe. To run a local script on a host: fleet exec --script <file> <host>" : ""));
+      // `fleet run <host> <cmd>` and `fleet run <host> <script>` are the commonest wrong guesses: name exec.
+      let hostFirst = false;
+      if (name && !cfg.recipes?.[name]) try { resolveHosts(cfg, name); hostFirst = true; } catch { /* not a selector */ }
+      if (!name || pos.length !== 1 || hostFirst) {
+        const scriptExt = /\.(sh|bash|py|ps1|js|ts|rb|pl)$/i;
+        // After a host only the program word counts, so `tasklist /v` is not a script.
+        const program = pos[1];
+        const script = hostFirst && program !== undefined && (scriptExt.test(program) || await Bun.file(program).exists()) ? program : undefined;
+        die("usage: fleet run <recipe>" + (hostFirst
+          ? `\n  run executes a named recipe, and '${name}' is a host. To run a command on it: fleet exec ${name} -- ${pos.length > 1 ? pos.slice(1).join(" ") : "<cmd…>"}`
+            + (script ? `\n  To run a local script on it: fleet exec --script ${script} ${name}` : "")
+          : pos.some((p) => scriptExt.test(p) || p.includes("/")) ? "\n  run executes a named recipe. To run a local script on a host: fleet exec --script <file> <host>" : ""));
       }
       const steps = cfg.recipes?.[name!];
       if (!steps) die(`unknown recipe '${name}' (have: ${Object.keys(cfg.recipes ?? {}).join(", ") || "none"})${didYouMean(name!, Object.keys(cfg.recipes ?? {}))}`
@@ -2912,6 +3513,11 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       return 0;
     }
 
+    case "__remote-win-transport": {
+      const [host, nonce] = rest;
+      return host && nonce && rest.length === 2 ? await runRemoteWinTransport(cfg, host, nonce) : 2;
+    }
+
     case "__win-session-transport": {
       const host = rest[0] ? cfg.hosts[rest[0]] : undefined;
       return host ? await runWinSessionTransport(host) : 2;
@@ -3129,13 +3735,19 @@ if (import.meta.main) {
   const [, , command, ...rest] = process.argv;
   jsonFailureCommand = fleetJsonCommand(command, rest);
   // Internal byte pipes (ssh ProxyCommand, the Windows session broker) keep the stream.
-  if (!command?.startsWith("__")) installSyncStdout();
+  if (!command?.startsWith("__") && command !== "mcp") installSyncStdout();
   Promise.resolve().then(async () => {
     const help = helpText(command ? [command, ...rest] : [], COLOR);
     if (help !== undefined) { console.log(help); return 0; }
     failurePhase = "config";
     const config = await loadConfig();
     failurePhase = "command";
+    if (command === "mcp") {
+      if (rest.length !== 1 || rest[0] !== "cu") die("usage: fleet mcp cu");
+      const { serveCu } = await import("./mcp-cu.ts");
+      serveCu(config);
+      return 0;
+    }
     return dispatch(command, rest, config);
   })
     .then((code) => { process.exitCode = code; })

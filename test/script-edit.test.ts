@@ -1,5 +1,5 @@
 import { test, expect, describe, spyOn } from "bun:test";
-import { interpreterFor, buildScriptCommand, diffLines, extensionFromShebang, readScriptSource, runScript, planEdits, lineStyle, parseEditList, editRemoteFile } from "../src/core.ts";
+import { interpreterFor, buildScriptCommand, diffLines, extensionFromShebang, readScriptSource, runScript, planEdits, lineStyle, parseEditList, editRemoteFile, fileAnchor } from "../src/core.ts";
 import type { FleetConfig } from "../src/config.ts";
 import * as ssh from "../src/ssh.ts";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -438,7 +438,7 @@ describe("edit review regressions", () => {
     const b64 = Buffer.from(text).toString("base64");
     const execute = spyOn(ssh, "exec").mockImplementation(async (host, command) => ({
       host: host.name, ok: true, code: 0, stderr: "", ms: 0,
-      stdout: command.includes("base64 <") && !command.includes("fleet-tmp") ? b64 : "",
+      stdout: command.includes("base64 <") && !command.includes("fleet-tmp") ? `0\n${b64}` : "",
     }));
     try {
       for (const last of ["missing", "\n"]) {
@@ -455,7 +455,7 @@ describe("edit review regressions", () => {
       expect(execute).toHaveBeenCalledTimes(1);
       execute.mockClear();
       const [written] = await editRemoteFile(cfg, "local", "f", edits);
-      expect(written).toEqual(preview);
+      expect(written).toEqual({ ...preview!, anchor: fileAnchor(Buffer.from("\uFEFFx\r\ny\r\nz\r\n")) });
       expect(execute).toHaveBeenCalledTimes(2);
       expect(execute.mock.calls[1]![1]).toContain(`[ "$cur" = '${b64}' ]`);
       expect(execute.mock.calls[1]![1]).toContain(Buffer.from("\uFEFFx\r\ny\r\nz\r\n").toString("base64"));
@@ -469,7 +469,7 @@ describe("edit review regressions", () => {
     const b64 = Buffer.from(text).toString("base64");
     const execute = spyOn(ssh, "exec").mockImplementation(async (host, command) => ({
       host: host.name, ok: true, code: 0, stderr: "", ms: 0,
-      stdout: command.includes("base64 <") && !command.includes("fleet-tmp") ? b64 : "",
+      stdout: command.includes("base64 <") && !command.includes("fleet-tmp") ? `0\n${b64}` : "",
     }));
     try {
       for (const edit of [

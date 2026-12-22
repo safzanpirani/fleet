@@ -32,7 +32,7 @@ test("a real batch keeps quoting and target identity, runs in order, and capture
     expect(calls).toBe(1);
     expect(result.effect).toBe("changed");
     expect(result.actions.map((step) => step.status)).toEqual(["completed", "completed", "completed"]);
-    expect(result.actions.map((step) => step.driverOutput)).toEqual(["reply click", "reply type_text", "reply drag"]);
+    expect(result.actions.map((step) => step.driverOutput)).toEqual(["✅ reply click", "✅ reply type_text", "✅ reply drag"]);
     const events = await fixture.read("events");
     expect(events.map((event: any) => event.tool)).toEqual(["click", "type_text", "drag"]);
     expect(events[1].payload.text).toBe(text);
@@ -67,6 +67,8 @@ test.each([
   { isError: true, content: [{ type: "text", text: "tool error" }] },
   { content: [{ type: "text", text: JSON.stringify({ status: "refused" }) }] },
   { escalation: { reason: "delivery_failed", target: "foreground" } },
+  { escalation: { reason: "foreground_blocked" } },
+  { content: [{ type: "text", text: "foreground_unavailable: exact target HWND 0x7, actual 0x9" }] },
   { effect: "refused", code: "capture_stale" },
   { code: "snapshot_id_required" },
   { code: "stale_element_token", suggestion: "read the elements again" },
@@ -87,6 +89,118 @@ test.each([
     expect(result.actions.map((step) => step.status)).toEqual(["completed", "failed", "not_run"]);
     expect(JSON.parse(result.actions[1]!.driverOutput)).toEqual(reply);
     expect((await fixture.read("events")).length).toBe(2);
+  } finally { await fixture.cleanup(); }
+});
+
+test.each(["", '{"status":"unknown"}', '{"jsonrpc":"2.0","id":2}', "unrecognized text"])("unknown mutation stops the batch without a replay: %j", async (reply) => {
+  const fixture = await cuaFixture();
+  try {
+    const result = await cuBatch(cfg, "local", "Fixture", [
+      { tool: "type_text", args: { text: "refuse" } },
+      { tool: "verify_state", args: { expect: [{ window: { exists: true } }] } },
+      { tool: "type_text", args: { text: "must not run" } },
+    ], { settleMs: 0 }, { snapshot, exec: async (host, script) => {
+      const proc = Bun.spawn(["/bin/bash", "-s"], { env: { ...fixture.env, CUA_FIXTURE_REPLY: reply },
+        stdin: new TextEncoder().encode(script), stdout: "pipe", stderr: "pipe" });
+      const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { host: host.name, ok: code === 0, code, stdout, stderr };
+    } });
+    expect(result.actions.map((step) => step.status)).toEqual(["unconfirmed", "not_run", "not_run"]);
+    expect(result.result.ok).toBe(false);
+    expect(await fixture.read("events")).toHaveLength(1);
+  } finally { await fixture.cleanup(); }
+});
+
+test.each([
+  ["press_key", { key: "Tab" }, { verified: false, delivery_mode: "background" }, 0, true],
+  ["hotkey", { keys: ["ctrl", "a"] }, { verified: false, delivery_mode: "foreground" }, 0, true],
+  ["scroll", { direction: "up" }, { path: "key_events", verified: false }, 0, true],
+  ["scroll", { direction: "up" }, { verified: false, delivery_mode: "foreground" }, 0, false],
+  ["press_key", { key: "Tab" }, { verified: false }, 0, false],
+  ["press_key", { key: "Tab" }, { isError: true, execution_state: "unknown" }, 1, false],
+  ["press_key", { key: "Tab" }, { isError: true, structuredContent: { execution_state: "unknown" } }, 0, false],
+] as const)("classifies pinned-driver %s receipt %j %j", async (tool, args, reply, exit, known) => {
+  const fixture = await cuaFixture();
+  try {
+    const result = await cuBatch(cfg, "local", "Fixture", [{ tool, args }, { tool: "type_text", args: { text: "next" } }],
+      { settleMs: 0 }, { snapshot, exec: async (host, script) => {
+        const proc = Bun.spawn(["/bin/bash", "-s"], { stdin: new TextEncoder().encode(script), stdout: "pipe", stderr: "pipe",
+          env: { ...fixture.env, CUA_FIXTURE_REPLY_TOOL: tool, CUA_FIXTURE_REPLY: JSON.stringify(reply), CUA_FIXTURE_REPLY_EXIT: String(exit) } });
+        const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        return { host: host.name, ok: code === 0, code, stdout, stderr };
+      } });
+    expect(result.actions.map((step) => step.status)).toEqual(known ? ["completed", "completed"] : ["unconfirmed", "not_run"]);
+    expect(await fixture.read("events")).toHaveLength(known ? 2 : 1);
+    if (!known) expect(result.result.stderr).toContain("inspect the window before issuing more input");
+  } finally { await fixture.cleanup(); }
+});
+
+test.each([false, true])("POSIX host cutoff prevents late input (in flight: %s)", async (inFlight) => {
+  const fixture = await cuaFixture();
+  try {
+    const result = await cuBatch(cfg, "local", "Fixture", [
+      { tool: "type_text", args: { text: "stall" } },
+      { tool: "type_text", args: { text: "must not run" } },
+    ], { settleMs: 0 }, { snapshot, exec: async (host, script) => {
+      const cutoff = inFlight ? "_fleet_dispatch_until=$(python3 -c 'import time; print(time.monotonic()+0.5)')" : "_fleet_dispatch_until=0";
+      const adjusted = script.replace(/^_fleet_input_batch 2>&1$/m, `${cutoff}\n$&`);
+      const proc = Bun.spawn(["/bin/bash", "-s"], { env: fixture.env, timeout: 2500,
+        stdin: new TextEncoder().encode(adjusted), stdout: "pipe", stderr: "pipe" });
+      const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { host: host.name, ok: code === 0, code, stdout, stderr };
+    } });
+    expect(result.actions.map((step) => step.status)).toEqual([inFlight ? "unconfirmed" : "not_run", "not_run"]);
+    if (inFlight) expect(await fixture.read("events")).toHaveLength(1);
+    else expect((await fixture.read("captures")).map((capture: { actions: number }) => capture.actions)).toEqual([0, 0]);
+  } finally { await fixture.cleanup(); }
+});
+
+test("a settle outside the request budget is rejected before discovery", async () => {
+  const neverSnapshot = async () => { throw new Error("discovery must not run"); };
+  await expect(cuAct(cfg, "local", "Fixture", "press_key", { key: "Tab" }, { settleMs: 15000 }, { snapshot: neverSnapshot }))
+    .rejects.toThrow("settleMs");
+  await expect(cuBatch(cfg, "local", "Fixture", [{ tool: "press_key", args: { key: "Tab" } }], { settleMs: 15000 }, { snapshot: neverSnapshot }))
+    .rejects.toThrow("settleMs");
+});
+
+test("discovery and input run under one shrinking request budget", async () => {
+  const limits: number[] = [];
+  await cuAct(cfg, "local", "Fixture", "press_key", { key: "Tab" }, {}, {
+    snapshot: async (_cfg, _sel, deps) => {
+      await deps!.exec!(host, "discover", "bash");
+      return snapshot();
+    },
+    exec: async (_host, command, _shell, opts) => {
+      limits.push(opts!.timeoutMs!);
+      if (command === "discover") await Bun.sleep(10);
+      return ok;
+    },
+  });
+  expect(limits).toHaveLength(2);
+  expect(limits[0]).toBeLessThanOrEqual(35000);
+  expect(limits[1]).toBeLessThan(limits[0]!);
+});
+
+test.each(["satisfied", "unsatisfied", "unknown", null])("checked batches only proceed after a satisfied predicate: %s", async (status) => {
+  const fixture = await cuaFixture();
+  const reply = status ? JSON.stringify({ status, predicates: [{ index: 0, status }] }) : "malformed reply";
+  try {
+    const result = await cuBatch(cfg, "local", "Fixture", [
+      { tool: "type_text", args: { text: "first" } },
+      { tool: "verify_state", args: { expect: [{ window: { exists: true } }] } },
+      { tool: "type_text", args: { text: "second" } },
+    ], { settleMs: 0 }, { snapshot, exec: async (_host, script) => {
+      const proc = Bun.spawn(["/bin/bash", "-s"], { env: { ...fixture.env, CUA_FIXTURE_VERIFY: reply },
+        stdin: new TextEncoder().encode(script), stdout: "pipe", stderr: "pipe" });
+      const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { host: "local", ok: code === 0, code, stdout, stderr };
+    } });
+    const passed = status === "satisfied";
+    expect(result.result.ok).toBe(passed);
+    expect(result.actions.map((step) => step.status)).toEqual(["completed", passed ? "verified" : "failed", passed ? "completed" : "not_run"]);
+    expect(result.actions[1]?.driverOutput).toBe(reply);
+    expect(result.actions[1]?.payload).toMatchObject({ pid: 42, window_id: 7, include_screenshot: false, timeout_ms: 0 });
+    expect(await fixture.read("events")).toHaveLength(passed ? 3 : 2);
   } finally { await fixture.cleanup(); }
 });
 

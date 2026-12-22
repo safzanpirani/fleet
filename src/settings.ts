@@ -62,7 +62,7 @@ export function doneGraceMs(host: Pick<Host, "settings">, env: Env = process.env
 }
 
 /** The reachability probe's cap. `pinned` is true when the environment or the
- *  config set it: a pinned cap gets no proxy bonus and no short `ls` cap. */
+ *  config set it: a pinned cap gets no proxy bonus. */
 export function probeTimeout(host: Pick<Host, "settings">, env: Env = process.env, cfg: FleetConfig | null = activeConfig()): { ms: number; pinned: boolean } {
   const k = knob(host, "probeTimeoutMs", env, cfg);
   return { ms: k.value, pinned: k.source !== "built-in" };

@@ -475,6 +475,7 @@ export function webcamStreamScript(
     : opts.vo === "window"
       ? [
           "-vf", `${selectFilter}scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+          ...(durationArgs.length ? ["-progress", "pipe:2", "-stats_period", "0.1"] : []),
           ...durationArgs, "-f", "nut", "-c:v", "mjpeg", "-q:v", "5", "pipe:1",
         ]
       : [
@@ -500,7 +501,8 @@ ${WINDOWS_WEBCAM_JOB}
 try {
   $proc=[Diagnostics.Process]::Start($si)
   [FleetWebcamJob]::Assign($job,$proc)
-  $err=$proc.StandardError.ReadToEndAsync()
+  # Timed window playback needs FFmpeg's frame progress while it is running.
+  $err=$proc.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
   $out=[Console]::OpenStandardOutput()
   $copy=$proc.StandardOutput.BaseStream.CopyToAsync($out)
   $control=$fleetControl.CopyToAsync([IO.Stream]::Null)
@@ -511,8 +513,9 @@ ${WINDOWS_SSHD_WATCH}
     if($done -eq 1 -or (Test-FleetSshdGone)){return}
   }
   $copy.GetAwaiter().GetResult()
+  $err.GetAwaiter().GetResult()
   $proc.WaitForExit()
-  if($proc.ExitCode -ne 0){throw ('Camera unavailable, busy, or permission denied: '+$err.Result)}
+  if($proc.ExitCode -ne 0){throw ('Camera unavailable, busy, or permission denied (FFmpeg exit '+$proc.ExitCode+')')}
 } finally {
   Stop-FleetWebcamTree $proc $job
   if($proc){[void]$proc.WaitForExit(1000); $proc.Dispose()}
@@ -567,6 +570,9 @@ export async function runWebcamStream(
   const write = io.write ?? ((s: string) => { process.stdout.write(s); });
   const getView = io.viewport ?? (() => currentViewport());
   let stopped = false;
+  let deadlineElapsed = false;
+  const trackPlayerFrames = meta.vo === "window" && (meta.durationS ?? 0) > 0;
+  let progressTail = "";
   let frames = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let errReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -576,6 +582,8 @@ export async function runWebcamStream(
   let enteredScreen = false;
   let restored = false;
   let stderrText = "";
+  const noFrameDeadlineError = () => new Error("Camera produced no complete frames before --for elapsed"
+    + (stderrText.trim() ? `: ${stderrText.trim()}` : ""));
   let resolveStop = () => {};
   const stopRequested = new Promise<undefined>(resolve => { resolveStop = () => resolve(undefined); });
   let producerCode: number | undefined;
@@ -618,9 +626,24 @@ export async function runWebcamStream(
       for (;;) {
         const { value, done } = await errReader!.read();
         if (done) break;
-        if (value) stderrText = (stderrText + dec.decode(value, { stream: true })).slice(-65536);
+        if (!value) continue;
+        const text = dec.decode(value, { stream: true });
+        if (!trackPlayerFrames) {
+          stderrText = (stderrText + text).slice(-65536);
+          continue;
+        }
+        // FFmpeg reports completed output frames, unlike a NUT header or
+        // an immediately opened player window. Do not count those as frames.
+        const lines = (progressTail + text).split(/\r?\n/);
+        progressTail = (lines.pop() ?? "").slice(-65536);
+        for (const line of lines) {
+          const frame = /^frame=\s*(\d+)$/.exec(line);
+          if (frame) frames = Math.max(frames, Number(frame[1]));
+          else if (!/^(?:fps|stream_\d+_\d+_q|bitrate|total_size|out_time(?:_us|_ms)?|dup_frames|drop_frames|speed|progress)=/.test(line))
+            stderrText = (stderrText + line + "\n").slice(-65536);
+        }
       }
-      stderrText += dec.decode();
+      stderrText += progressTail + dec.decode();
       return stderrText;
     })();
     // Always observe drain errors, including when renderer setup fails first.
@@ -629,7 +652,7 @@ export async function runWebcamStream(
       offDeadline = (io.setDeadline ?? ((handler, ms) => {
         const timer = setTimeout(handler, ms);
         return () => clearTimeout(timer);
-      }))(stopStream, Math.round(meta.durationS * 1000));
+      }))(() => { if (!stopped) { deadlineElapsed = true; stopStream(); } }, Math.round(meta.durationS * 1000));
     }
     if (meta.vo === "window") {
       const runPlayer = io.spawnWindowPlayer ?? (async (title, stream, signal) => {
@@ -660,6 +683,7 @@ export async function runWebcamStream(
       restoreTerminal();
       cancelReaders();
       proc.kill();
+      if (deadlineElapsed && frames === 0) throw noFrameDeadlineError();
       if (!result) return { host: meta.host, device: meta.device, vo: meta.vo, frames };
       if (!stopped) {
         if (completedCode !== undefined && completedCode !== 0)
@@ -768,8 +792,10 @@ export async function runWebcamStream(
       }
       if (!stopped && length) throw new Error("Camera produced an incomplete RGB frame");
     }
+    if (deadlineElapsed && frames === 0) throw noFrameDeadlineError();
     if (stopped) return { host: meta.host, device: meta.device, vo: meta.vo, frames };
     const completion = await Promise.race([Promise.all([exited, stderrPromise]), stopRequested]);
+    if (deadlineElapsed && frames === 0) throw noFrameDeadlineError();
     if (completion && (completion[0] !== 0 || frames === 0))
       throw new Error(completion[1].trim() || (completion[0] !== 0 ? `Webcam producer exited with code ${completion[0]}` : "Camera produced no complete frames"));
     return { host: meta.host, device: meta.device, vo: meta.vo, frames };

@@ -20,8 +20,8 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 
 import { createHash } from "node:crypto";
 import { fstatSync, readFileSync, statSync, type Stats } from "node:fs";
 import { installLockScript } from "./install-lock.ts";
-import { assertPrivateSecret, fleetStateDir } from "./perms.ts";
-import { execParallelism, knob, probeTimeout, sshMux, winSessionIdleMs, type Knob, type SettingSource } from "./settings.ts";
+import { assertPrivateSecret } from "./perms.ts";
+import { execParallelism, knob, sshMux, winSessionIdleMs, type Knob, type SettingSource } from "./settings.ts";
 import { bunInstallStep, DEFAULT_TOOL_SYNC_PARALLELISM, mapPool, TOOL_STATUS_HOST_PARALLELISM } from "./tools.ts";
 import { DIFF_MAX_BYTES, decodeDiffText, unifiedDiff } from "./diff.ts";
 import {
@@ -42,6 +42,7 @@ import {
   validateRegionLocator, validateRegionOptions, PV_SENTINEL, REGION_PY,
   type CuRegion, type CuRegionError, type CuRegionLocator, type CuRegionParse, type CuRegionParseOptions,
 } from "./perception.ts";
+import { CU_PY_READ_RPC, CU_REPLY_BRANCHES, cuExecutionUnknown } from "./cu-wire.ts";
 
 // ── tiny arg helpers (shared by cli flag parsing + recipe step parsing) ──────
 export function pullFlag(rest: string[], flag: string): boolean {
@@ -208,21 +209,13 @@ export async function probeHttp(url: string, timeoutMs = 4000): Promise<boolean>
  *  ssh *route* to a live box reads differently from a box that's actually off. */
 export async function lsHosts(
   cfg: FleetConfig, onResult?: (r: HostReport) => void,
-  opts: { statePath?: string; probe?: typeof probeDetail; http?: typeof probeHttp } = {},
+  opts: { probe?: typeof probeDetail; http?: typeof probeHttp } = {},
 ): Promise<HostReport[]> {
-  // Every reachable host answers in well under a second, so the full probe cap
-  // is only ever spent on dead ones. A host that was down on the last `ls`
-  // gets a short cap; a host that answered keeps the full one, so a slow link
-  // to a live box is never cut short.
-  const statePath = opts.statePath ?? join(fleetStateDir(), "ls-state.json");
-  const known = await readLsState(statePath);
   const reports = await Promise.all(Object.values(cfg.hosts).map(async (h) => {
-    // A probe cap the environment or the config pins is never cut short.
-    const cap = known[h.name] === false && !resolveProxy(h) && !probeTimeout(h, process.env, cfg).pinned
-      ? LS_KNOWN_DOWN_CAP_MS : undefined;
     // The health URL is checked alongside ssh, not after it times out.
     const http = h.health ? (opts.http ?? probeHttp)(h.health) : undefined;
-    const result = await (opts.probe ?? probeDetail)(h, cap);
+    // An existing control master can still run a command when new logins fail.
+    const result = await (opts.probe ?? probeDetail)(h, undefined, { fresh: true });
     const up = result.up;
     const httpUp = !up && http ? await http : undefined;
     const refused = featureRefusals(h, cfg);
@@ -236,28 +229,7 @@ export async function lsHosts(
     onResult?.(rep);
     return rep;
   }));
-  await writeLsState(statePath, Object.fromEntries(reports.map((r) => [r.name, r.up])));
   return reports;
-}
-
-export const LS_KNOWN_DOWN_CAP_MS = 1500;
-
-async function readLsState(path: string): Promise<Record<string, boolean>> {
-  try {
-    // node:fs, not Bun.file: on Windows (Bun 1.4.2) Bun.file(missing).text()
-    // never settles and holds no handle, so the CLI exited 0 mid-command.
-    const data = JSON.parse(await readFile(path, "utf8"));
-    return data && typeof data === "object" ? data : {};
-  } catch { return {}; }
-}
-
-async function writeLsState(path: string, state: Record<string, boolean>): Promise<void> {
-  try {
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const tmp = `${path}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
-    await rename(tmp, path);
-  } catch { /* a hint cache; ls is still correct without it */ }
 }
 
 // ── exec ──────────────────────────────────────────────────────────────────────
@@ -683,34 +655,83 @@ function refuseWindowsSudo(host: Host, win: boolean, sudo?: boolean): void {
   if (win && sudo) throw new Error(`${host.name}: --sudo needs a POSIX shell (Linux, mac, or --wsl)`);
 }
 
-/** Read a remote file and return its bytes as UTF-8 text. */
+/** A remote file's exact bytes, decoded as UTF-8, and its modification time in
+ *  Unix seconds (0 when the host cannot report one). */
+export interface RemoteFile { text: string; b64: string; bytes: Buffer; mtime: number }
+
+/** Read a remote file and return its bytes as UTF-8 text. `maxBytes` refuses a
+ *  larger file on the host, before any of it crosses the wire. */
 export async function readRemoteFile(
-  host: Host, path: string, shell: Shell = "auto", opts: { sudo?: boolean } = {},
-): Promise<{ text: string; b64: string }> {
+  host: Host, path: string, shell: Shell = "auto",
+  opts: { sudo?: boolean; maxBytes?: number; verb?: "edit" | "read" | "write" } = {},
+): Promise<RemoteFile> {
   const win = host.os === "windows" && shell !== "wsl" && shell !== "bash";
   refuseWindowsSudo(host, win, opts.sudo);
+  const limit = opts.maxBytes;
+  const tooBig = (n: string) => `file is ${n} bytes, over the ${limit}-byte limit for text reads; use fleet cp`;
+  // The first stdout line is the mtime; the rest is the file as base64.
   const posix = `${bashPathAssignment("p", path)}
 d=$(dirname -- "$p")
 [ -e "$p" ] || { if [ -d "$d" ] && [ ! -x "$d" ]; then echo "permission denied (cannot enter $d); pass --sudo" 1>&2; else echo "no such file" 1>&2; fi; exit 2; }
 [ -f "$p" ] || { echo "not a regular file" 1>&2; exit 2; }
 [ -r "$p" ] || { echo "permission denied (owned by $(ls -ld -- "$p" 2>/dev/null | awk '{print $3}'); pass --sudo)" 1>&2; exit 2; }
+${limit === undefined ? "" : `n=$(wc -c < "$p" | tr -d ' ')
+[ "$n" -le ${limit} ] || { echo "${tooBig("$n")}" 1>&2; exit 3; }
+`}m=$(stat -c %Y -- "$p" 2>/dev/null || stat -f %m -- "$p" 2>/dev/null || echo 0)
+printf '%s\\n' "$m"
 set -o pipefail
-base64 < "$p" | tr -d '\\n'`;
+${limit === undefined ? `base64 < "$p"` : `head -c ${limit + 1} < "$p" | base64`} | tr -d '\\n'`;
   const cmd = win
-    ? `[Convert]::ToBase64String([IO.File]::ReadAllBytes('${psEsc(path)}'))`
+    ? [
+        `$p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('${psEsc(path)}')`,
+        `$f = Get-Item -LiteralPath $p -Force -ErrorAction Stop`,
+        `if ($f.PSIsContainer) { throw 'not a regular file' }`,
+        ...(limit === undefined ? [`$b = [IO.File]::ReadAllBytes($f.FullName)`] : [
+          `if ($f.Length -gt ${limit}) { throw "${tooBig("$($f.Length)")}" }`,
+          // The size above may be stale: read at most one byte past the limit.
+          `$buf = New-Object byte[] ${limit + 1}; $n = 0`,
+          `$s = [IO.File]::OpenRead($f.FullName)`,
+          `try { while ($n -lt $buf.Length) { $r = $s.Read($buf, $n, $buf.Length - $n); if ($r -le 0) { break }; $n += $r } } finally { $s.Dispose() }`,
+          `if ($n -gt ${limit}) { throw "${tooBig("more than " + limit)}" }`,
+          `$b = New-Object byte[] $n; [Array]::Copy($buf, $b, $n)`,
+        ]),
+        `[string][int64][math]::Floor(($f.LastWriteTimeUtc - [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).TotalSeconds)`,
+        `[Convert]::ToBase64String($b)`,
+      ].join("\n")
     : opts.sudo ? asRoot(posix, { password: await sudoPassword(host), host: host.name }) : posix;
   const r = await exec(host, cmd, shell);
   if (!r.ok) throw new Error(`${host.name}: cannot read ${path}: ${r.stderr.trim() || "exit " + r.code}`);
-  const b64 = r.stdout.replace(/\s/g, "");
+  const nl = r.stdout.indexOf("\n");
+  if (nl < 0) throw new Error(`${host.name}: cannot read ${path}: the host sent no file header`);
+  const mtime = Number(r.stdout.slice(0, nl).trim());
+  const b64 = r.stdout.slice(nl + 1).replace(/\s/g, "");
   const bytes = Buffer.from(b64, "base64");
+  // The host stops reading one byte past the limit, so a file that grew after
+  // its size check arrives truncated and is refused here.
+  if (limit !== undefined && bytes.length > limit)
+    throw new Error(`${host.name}: cannot read ${path}: ${tooBig(`more than ${limit}`)}`);
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    throw new Error(`${host.name}: cannot edit ${path}: file is not valid UTF-8`);
+  } catch (e) {
+    throw new Error(`${host.name}: cannot ${opts.verb ?? "edit"} ${path}: file is not valid UTF-8 text${opts.verb === "read" ? "; use fleet cp for binary files" : ""}`, { cause: e });
   }
-  return { text, b64 };
+  return { text, b64, bytes, mtime: Number.isSafeInteger(mtime) && mtime > 0 ? mtime : 0 };
 }
+
+/** The content anchor `fleet read` prints and `fleet edit --anchor` checks: the
+ *  first 12 hex digits of the SHA-256 of the file's exact bytes. */
+export function fileAnchor(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex").slice(0, 12);
+}
+
+function assertAnchor(anchor: string, command: string): void {
+  if (!/^[0-9a-f]{12}$/.test(anchor))
+    throw new Error(`${command}: --anchor must be the 12 hex digits fleet read printed (got '${anchor}')`);
+}
+
+const anchorMismatch = (path: string) =>
+  `${path} changed since read: its anchor no longer matches; read it again before editing`;
 
 /** Read a remote file's bytes for `fleet diff`, refusing anything over
  *  `maxBytes` on the host so a large file never crosses the wire. */
@@ -771,9 +792,34 @@ export async function diffFiles(
   return { identical: diff === "", a: a.label, b: b.label, diff };
 }
 
-/** Write text to a remote file, but only if it still matches `expectB64` — so a
- *  change made on the host between our read and our write aborts instead of
- *  being silently overwritten. */
+/** Wait this long for another fleet write to the same place to finish. */
+const WRITE_LOCK_WAIT_S = 30;
+
+/** Write text to a remote file through a private sibling temp file and a
+ *  rename, so the file is always either the old bytes or the new ones.
+ *
+ *  - Fleet writers hold a lock from the check to the rename: on POSIX flock (or
+ *    perl's flock where the binary is missing) on a per-target file under
+ *    /tmp/fleet-locks-<uid> (root: /run/fleet-locks), so writers running as the
+ *    same user (root under --sudo) exclude each other whatever their
+ *    environment; on Windows a named
+ *    mutex per resolved path. A process that is not fleet takes no lock and can
+ *    still change the file inside that window.
+ *  - With `expectB64` the file must still hold exactly those bytes, so a change
+ *    made between our read and our write aborts instead of being overwritten.
+ *    The temp file is created exclusively (`mktemp`, 0600; Windows `CreateNew`).
+ *    On POSIX any ACL it inherited is dropped, then `cp -p` gives it the
+ *    target's bytes, mode, owner and ACL before the new bytes land; a staged
+ *    file whose owner, group, mode or ACL differs from the target's is refused
+ *    (non-root cannot keep a foreign owner: pass --sudo), and so is a target
+ *    whose ACL the host has no tool to read exactly. On Windows it gets the
+ *    target's DACL before any byte and is swapped in by `File.Replace` with a
+ *    backup; a failed swap restores whichever copy survived and never deletes
+ *    the only one.
+ *  - With `null` the file must not exist yet. The publish step (`ln` checked
+ *    with `-ef`; `File.Move` on Windows) never replaces an entry that appeared
+ *    meanwhile and never lands inside a directory that appeared in its place.
+ *    A POSIX filesystem without hard links refuses creates. */
 export async function writeRemoteFile(
   host: Host, path: string, text: string, expectB64: string | null, shell: Shell = "auto",
   deps: { exec?: typeof exec; sudo?: boolean } = {},
@@ -783,31 +829,153 @@ export async function writeRemoteFile(
   const next = Buffer.from(text, "utf8").toString("base64");
   const expectHash = expectB64 === null ? null
     : createHash("sha256").update(Buffer.from(expectB64, "base64")).digest("hex");
+  const shown = psEsc(path);
   const cmd = win
     ? [
-        `$p = '${psEsc(path)}'`,
-        ...(expectHash === null ? [] : [
-          `$cur = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()`,
-          `if ($cur -ne '${expectHash}') { Write-Error 'fleet: ${psEsc(path)} changed on the host since it was read — aborting'; exit 3 }`,
+        `$p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('${shown}')`,
+        `$key = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($p.ToLowerInvariant()))).Replace('-', '')`,
+        `try { $lock = [Threading.Mutex]::new($false, "Global\\fleet-write-$key") } catch { $lock = [Threading.Mutex]::new($false, "Local\\fleet-write-$key") }`,
+        `$held = $false`,
+        `try {`,
+        `  try { $held = $lock.WaitOne(${WRITE_LOCK_WAIT_S * 1000}) } catch [Threading.AbandonedMutexException] { $held = $true }`,
+        `  if (-not $held) { throw 'fleet: another fleet write to ${shown} held its lock for ${WRITE_LOCK_WAIT_S} s — aborting' }`,
+        ...(expectHash === null ? [
+          `  if (Test-Path -LiteralPath $p) { throw 'fleet: ${shown} already exists; read it and pass its anchor to replace it' }`,
+        ] : [
+          `  if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw 'fleet: ${shown} no longer exists on the host — aborting' }`,
+          `  $cur = (Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()`,
+          `  if ($cur -ne '${expectHash}') { throw 'fleet: ${shown} changed on the host since it was read — aborting' }`,
         ]),
-        `[IO.File]::WriteAllBytes($p, [Convert]::FromBase64String('${next}'))`,
+        `  $dir = [IO.Path]::GetDirectoryName($p); $leaf = [IO.Path]::GetFileName($p)`,
+        `  $tmp = [IO.Path]::Combine($dir, '.' + $leaf + '.fleet-tmp.' + [guid]::NewGuid().ToString('N'))`,
+        `  $bak = [IO.Path]::Combine($dir, '.' + $leaf + '.fleet-bak.' + [guid]::NewGuid().ToString('N'))`,
+        `  $done = $false`,
+        `  try {`,
+        // Create the temp empty and exclusively, and give it the target's DACL
+        // before any byte lands in it, so it is never more readable than the target.
+        // The session runs with ErrorActionPreference Continue: every cmdlet that
+        // guards content says -ErrorAction Stop, so its failure aborts the write.
+        `    ([IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)).Dispose()`,
+        ...(expectHash === null ? [] : [
+          `    $sd = [Security.AccessControl.FileSecurity]::new()`,
+          `    $sd.SetSecurityDescriptorSddlForm((Get-Acl -LiteralPath $p -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access'), 'Access')`,
+          `    Set-Acl -LiteralPath $tmp -AclObject $sd -ErrorAction Stop`,
+        ]),
+        `    [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('${next}'))`,
+        expectHash === null ? `    [IO.File]::Move($tmp, $p)` : `    [IO.File]::Replace($tmp, $p, $bak)`,
+        `    $done = $true`,
+        `  } finally {`,
+        // A failed Replace can leave the original at $bak and the new bytes at
+        // $tmp. Put one back at $p, and delete only copies that are not the last.
+        ...(expectHash === null ? [] : [
+          `    if (-not (Test-Path -LiteralPath $p)) {`,
+          `      try { if (Test-Path -LiteralPath $bak) { [IO.File]::Move($bak, $p) } elseif (Test-Path -LiteralPath $tmp) { [IO.File]::Move($tmp, $p) } } catch { }`,
+          `    }`,
+        ]),
+        ...(expectHash === null ? [
+          // A create's temp holds only the new bytes; the host loses nothing.
+          `    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }`,
+        ] : [
+          `    if (Test-Path -LiteralPath $p) {`,
+          `      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }`,
+          `      if ($done -and (Test-Path -LiteralPath $bak)) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }`,
+          `      if (-not $done -and (Test-Path -LiteralPath $bak)) { [Console]::Error.WriteLine("fleet: the previous content is kept at $bak") }`,
+          `    } else {`,
+          `      [Console]::Error.WriteLine("fleet: $p is missing; surviving copies: $tmp $bak")`,
+          `    }`,
+        ]),
+        `  }`,
+        `} finally {`,
+        `  if ($held) { $lock.ReleaseMutex() }`,
+        `  $lock.Dispose()`,
+        `}`,
       ].join("\n")
     : [
         `set -e`,
         bashPathAssignment("p", path),
         `[ ! -L "$p" ] || { echo 'fleet: refusing to replace symlink '"$p" 1>&2; exit 4; }`,
-        ...(expectB64 === null ? [] : [
+        `d=$(dirname -- "$p"); b=$(basename -- "$p")`,
+        `[ -d "$d" ] || { echo 'fleet: no such directory '"$d" 1>&2; exit 2; }`,
+        `tmp=`,
+        `trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT`,
+        `trap 'exit 129' HUP INT TERM`,
+        // macOS: GNU coreutils earlier in PATH cannot read or copy its ACLs.
+        `fleet_darwin=; [ "$(uname -s)" != Darwin ] || fleet_darwin=1`,
+        // Prints a file's extended ACL entries (empty for none), or "unknown"
+        // when the host has an ACL marker but no tool to read it exactly.
+        `fleet_acl() { if [ -n "$fleet_darwin" ]; then /bin/ls -lend -- "$1" | sed 1d; elif command -v getfacl >/dev/null 2>&1; then getfacl -cps -- "$1" 2>/dev/null; elif [ "$(ls -ld -- "$1" | cut -c11)" = + ]; then echo unknown; fi; }`,
+        // The lock is a per-target file in one fixed directory per uid, whatever
+        // the session's environment, so it needs no access to the target's
+        // directory and works on NFS. Fleet writers running as the same user
+        // (root under --sudo) exclude each other. Root's lives where only root
+        // can create entries. The directory is never chmodded: an existing one
+        // must already be a real 0700 directory owned by this uid.
+        `if [ "$(id -u)" = 0 ]; then if [ -d /run ]; then ld=/run/fleet-locks; else ld=/var/run/fleet-locks; fi; else ld="/tmp/fleet-locks-$(id -u)"; fi`,
+        `mkdir -m 700 -- "$ld" 2>/dev/null || true`,
+        `lm=$(stat -c %a -- "$ld" 2>/dev/null || stat -f %Lp -- "$ld" 2>/dev/null || true)`,
+        `[ -d "$ld" ] && [ ! -L "$ld" ] && [ -O "$ld" ] && [ "$lm" = 700 ] || { echo 'fleet: cannot lock writes: '"$ld"' must be a directory owned by '"$(id -un)"' with mode 700 — remove or fix it' 1>&2; exit 5; }`,
+        `rd=$(cd -P -- "$d" && pwd -P)`,
+        `exec 9>>"$ld/$(printf %s "$rd/$b" | cksum | tr ' ' '-').lock"`,
+        `if command -v flock >/dev/null 2>&1; then`,
+        `  flock -E 75 -w ${WRITE_LOCK_WAIT_S} 9 || fleet_lock=$?`,
+        `elif command -v perl >/dev/null 2>&1; then`,
+        `  perl -MFcntl=:flock -e 'open(my $f, ">>&=", 9) or exit 3; for (1 .. ${WRITE_LOCK_WAIT_S * 10}) { exit 0 if flock($f, LOCK_EX | LOCK_NB); exit 3 unless $!{EWOULDBLOCK}; select(undef, undef, undef, 0.1) } exit 75' || fleet_lock=$?`,
+        `else`,
+        `  fleet_lock=none`,
+        `fi`,
+        `case "\${fleet_lock:-0}" in`,
+        `  0) ;;`,
+        `  75) echo 'fleet: another fleet write to '"$p"' held its lock for ${WRITE_LOCK_WAIT_S} s — aborting' 1>&2; exit 5 ;;`,
+        `  none) echo 'fleet: cannot lock writes to '"$p"': neither flock nor perl is installed' 1>&2; exit 5 ;;`,
+        `  *) echo 'fleet: cannot lock writes to '"$p"': locking is not supported for '"$ld" 1>&2; exit 5 ;;`,
+        `esac`,
+        ...(expectB64 === null ? [
+          `[ ! -e "$p" ] && [ ! -L "$p" ] || { echo 'fleet: '"$p"' already exists; read it and pass its anchor to replace it' 1>&2; exit 3; }`,
+          // mktemp: a new 0600 file under a random name, so nothing pre-planted is
+          // written through. A create keeps the ACL the directory gives new files.
+          `tmp=$(mktemp -- "$d/.$b.fleet-tmp.XXXXXX")`,
+          `printf %s '${next}' | base64 -d > "$tmp"`,
+          `chmod -- "$(printf '%o' $(( 0666 & ~$(umask) )))" "$tmp"`,
+          // ln fails on any existing entry, a dangling symlink included. Into a
+          // directory (or a symlink to one) that appeared at $p it would link
+          // inside it, which -ef catches. There is no fallback: a rename that
+          // "does not replace" checks first and renames second.
+          `if ln -- "$tmp" "$p" 2>/dev/null; then`,
+          `  if [ ! "$p" -ef "$tmp" ]; then stray="$p/$(basename -- "$tmp")"; if [ "$stray" -ef "$tmp" ]; then rm -f -- "$stray"; fi; echo 'fleet: '"$p"' became a directory during the write — aborting' 1>&2; exit 3; fi`,
+          `elif [ -e "$p" ] || [ -L "$p" ]; then`,
+          `  echo 'fleet: '"$p"' appeared on the host during the write — aborting' 1>&2; exit 3`,
+          `else`,
+          `  echo 'fleet: cannot create '"$p"': its filesystem does not support hard links (FAT, exFAT, some network mounts), and fleet creates files only through one so it never replaces a file that appears meanwhile; use fleet cp' 1>&2; exit 3`,
+          `fi`,
+        ] : [
+          `[ -f "$p" ] && [ ! -L "$p" ] || { echo 'fleet: '"$p"' no longer exists on the host (or is not a regular file) — aborting' 1>&2; exit 3; }`,
           `cur=$(base64 < "$p" | tr -d '\\n')`,
           `[ "$cur" = '${expectB64}' ] || { echo 'fleet: '"$p"' changed on the host since it was read — aborting' 1>&2; exit 3; }`,
+          `[ "$(fleet_acl "$p")" != unknown ] || { echo 'fleet: '"$p"' has an ACL and getfacl is not installed to copy it exactly — aborting' 1>&2; exit 6; }`,
+          // A new 0600 file under a random name. An ACL the directory made it
+          // inherit is dropped and must be gone before any byte lands in it
+          // (macOS does not mask inherited entries by mode).
+          `tmp=$(mktemp -- "$d/.$b.fleet-tmp.XXXXXX")`,
+          `if [ -n "$fleet_darwin" ]; then /bin/chmod -N -- "$tmp" 2>/dev/null || true; elif command -v setfacl >/dev/null 2>&1; then setfacl -b -- "$tmp" 2>/dev/null || true; fi`,
+          `[ -z "$(fleet_acl "$tmp")" ] || { echo 'fleet: cannot clear the ACL '"$tmp"' inherited from '"$d"' — aborting' 1>&2; exit 6; }`,
+          // The target's own bytes, mode, owner, ACL and xattrs, so the new bytes
+          // land in a file exactly as readable as the target already is.
+          `cpbin=cp; [ -z "$fleet_darwin" ] || cpbin=/bin/cp`,
+          `cperr=$("$cpbin" -p -- "$p" "$tmp" 2>&1) || cpfail=1`,
+          `fleet_meta() { stat -c '%a %u %g' -- "$1" 2>/dev/null || stat -f '%Mp%Lp %u %g' -- "$1"; }`,
+          `read -r wm wu wg <<< "$(fleet_meta "$p")"`,
+          `fleet_same() { read -r gm gu gg <<< "$(fleet_meta "$tmp")"; [ "$wm" = "$gm" ] || { echo 'fleet: cannot keep the mode of '"$p"' ('"$wm"'; the replacement would be '"$gm"') — aborting' 1>&2; exit 6; }; [ "$(fleet_acl "$p")" = "$(fleet_acl "$tmp")" ] || { echo 'fleet: cannot reproduce the ACL of '"$p"' on its replacement — aborting' 1>&2; exit 6; }; }`,
+          `read -r gm gu gg <<< "$(fleet_meta "$tmp")"`,
+          `[ "$wu:$wg" = "$gu:$gg" ] || { echo 'fleet: cannot keep the owner of '"$p"' (uid:gid '"$wu:$wg"') writing as '"$(id -un)"'; the replacement would be '"$gu:$gg"'. Pass --sudo, or edit as the owner' 1>&2; exit 6; }`,
+          `[ -z "\${cpfail:-}" ] || { echo 'fleet: cannot copy the metadata of '"$p"': '"$cperr" 1>&2; exit 6; }`,
+          `fleet_same`,
+          // A read-only target (0444) makes the staged copy read-only too: lift
+          // u+w for the write, put the exact mode back, and check it again.
+          `if [ -w "$tmp" ]; then printf %s '${next}' | base64 -d > "$tmp"; else chmod -- u+w "$tmp"; printf %s '${next}' | base64 -d > "$tmp"; chmod -- "$wm" "$tmp"; fleet_same; fi`,
+          `[ -f "$p" ] && [ ! -L "$p" ] || { echo 'fleet: '"$p"' stopped being a regular file during the write — aborting' 1>&2; exit 3; }`,
+          `mv -f -- "$tmp" "$p"`,
+          `tmp=`,
         ]),
-        // Copy metadata to a sibling temp before replacing the contents. The
-        // final rename stays atomic without dropping executable bits/ownership.
-        `tmp="$p.fleet-tmp.$$"`,
-        `trap 'rm -f -- "$tmp"' EXIT HUP INT TERM`,
-        `cp -p -- "$p" "$tmp"`,
-        `printf %s '${next}' | base64 -d > "$tmp"`,
-        `mv -- "$tmp" "$p"`,
-        `trap - EXIT HUP INT TERM`,
       ].join("\n");
   return (deps.exec ?? exec)(host,
     deps.sudo && !win ? asRoot(cmd, { password: await sudoPassword(host), host: host.name }) : cmd, shell);
@@ -819,11 +987,32 @@ export interface EditResult {
   diff: string;
   /** Set when fleet rewrote the newlines in old/new to match the file's style. */
   lineEndings?: "crlf" | "lf";
+  /** The file's anchor after the write; absent on a dry run or a failure. */
+  anchor?: string;
   error?: string;
 }
 
 /** One find-and-replace. `new` defaults to "" (delete the match). */
 export interface EditSpec { old: string; new?: string; all?: boolean }
+
+/** Replace whole lines `from`-`to` (1-based, inclusive) of the anchored text.
+ *  `new` defaults to "" (delete the lines). */
+export interface LineEdit { from: number; to: number; new?: string }
+
+const isLineEdits = (edits: EditSpec[] | LineEdit[]): edits is LineEdit[] =>
+  edits.length > 0 && "from" in edits[0]!;
+
+/** Parse `N`, `N-M` or (with `openEnd`) `N-` into a 1-based inclusive range;
+ *  `to` is undefined for `N-`. */
+export function parseLineRange(spec: string, flag: string, openEnd = false): { from: number; to?: number } {
+  const m = /^(\d+)(?:-(\d*))?$/.exec(spec.trim());
+  const from = m ? Number(m[1]) : NaN;
+  const to = m?.[2] === undefined ? from : m[2] === "" ? undefined : Number(m[2]);
+  if (!m || !Number.isSafeInteger(from) || from < 1 || (to === undefined && !openEnd)
+      || (to !== undefined && (!Number.isSafeInteger(to) || to < from)))
+    throw new Error(`${flag} needs N or N-M${openEnd ? " or N-" : ""} with 1 ≤ N ≤ M (got '${spec}')`);
+  return to === undefined ? { from } : { from, to };
+}
 
 export type EditPlan =
   | { ok: true; next: string; replacements: number; lineEndings?: "crlf" | "lf" }
@@ -923,25 +1112,45 @@ const fitLineEndings = (s: string, style: ReturnType<typeof lineStyle>): string 
   style === "crlf" ? s.replace(/\r?\n/g, "\r\n")
     : style === "lf" ? s.replace(/\r\n/g, "\n") : s;
 
-/** Parse an `--edits` list: a JSON array of {old, new?, all?}. Unknown keys
- *  are refused, so a typo such as "replace" cannot become a silent deletion. */
-export function parseEditList(json: string, source: string): EditSpec[] {
+/** Parse an `--edits` list: a JSON array of {old, new?, all?} or of
+ *  {lines, new?}. Unknown keys are refused, so a typo such as "replace" cannot
+ *  become a silent deletion. */
+export function parseEditList(json: string, source: string): EditSpec[] | LineEdit[] {
   let value: unknown;
   try { value = JSON.parse(json); }
-  catch (e) { throw new Error(`fleet edit: --edits ${source} is not valid JSON: ${e instanceof Error ? e.message : String(e)}`); }
+  catch (e) { throw new Error(`fleet edit: --edits ${source} is not valid JSON: ${e instanceof Error ? e.message : String(e)}`, { cause: e }); }
+  return editItems(value, `fleet edit: --edits ${source}`);
+}
+
+/** Validate a parsed edit list (from `--edits` or the MCP `edits` argument).
+ *  One list holds text edits or line edits, never both: line numbers name the
+ *  anchored text, which a text edit earlier in the list would already shift. */
+export function editItems(value: unknown, label: string): EditSpec[] | LineEdit[] {
   if (!Array.isArray(value) || value.length === 0)
-    throw new Error(`fleet edit: --edits ${source} must be a non-empty JSON array of {"old", "new", "all"} objects`);
-  return value.map((item, k): EditSpec => {
-    const where = `fleet edit: --edits ${source} item ${k + 1}`;
+    throw new Error(`${label} must be a non-empty JSON array of {"old", "new", "all"} or {"lines", "new"} objects`);
+  const items = value.map((item, k): EditSpec | LineEdit => {
+    const where = `${label} item ${k + 1}`;
     if (typeof item !== "object" || item === null || Array.isArray(item)) throw new Error(`${where} is not an object`);
-    const extra = Object.keys(item).filter((key) => !["old", "new", "all"].includes(key));
-    if (extra.length) throw new Error(`${where} has unknown key ${extra.map((key) => `"${key}"`).join(", ")}; use "old", "new" and "all"`);
-    const { old, new: neu, all } = item as Record<string, unknown>;
-    if (typeof old !== "string" || !old) throw new Error(`${where} needs a non-empty string "old"`);
+    const byLine = "lines" in item;
+    const allowed = byLine ? ["lines", "new"] : ["old", "new", "all"];
+    const extra = Object.keys(item).filter((key) => !allowed.includes(key));
+    if (extra.length) throw new Error(`${where} has unknown key ${extra.map((key) => `"${key}"`).join(", ")}; use "old", "new" and "all", or "lines" and "new"`);
+    const { old, new: neu, all, lines } = item as Record<string, unknown>;
     if (neu !== undefined && typeof neu !== "string") throw new Error(`${where} has a non-string "new"`);
+    const replacement = neu === undefined ? {} : { new: neu as string };
+    if (byLine) {
+      if (typeof lines !== "string" && typeof lines !== "number") throw new Error(`${where} needs "lines" as "N" or "N-M"`);
+      const { from, to } = parseLineRange(String(lines), `${where} "lines"`);
+      return { from, to: to!, ...replacement };
+    }
+    if (typeof old !== "string" || !old) throw new Error(`${where} needs a non-empty string "old"`);
     if (all !== undefined && typeof all !== "boolean") throw new Error(`${where} has a non-boolean "all"`);
-    return { old, ...(neu === undefined ? {} : { new: neu }), ...(all === undefined ? {} : { all }) };
+    return { old, ...replacement, ...(all === undefined ? {} : { all }) };
   });
+  const lineCount = items.filter((e) => "from" in e).length;
+  if (lineCount && lineCount !== items.length)
+    throw new Error(`${label} mixes "lines" edits with "old" edits; send them as two edits, reading the new anchor in between`);
+  return items as EditSpec[] | LineEdit[];
 }
 
 /** Apply edits in order to `text`. Pure: the remote read and write live in
@@ -978,6 +1187,52 @@ export function planEdits(text: string, edits: EditSpec[], path: string): EditPl
     total += n;
   }
   return { ok: true, next: cur, replacements: total, ...(lineEndings ? { lineEndings } : {}) };
+}
+
+/** Lines with their terminators attached; joining them restores the text. */
+const linesWithEnds = (text: string): string[] => text === "" ? [] : text.split(/(?<=\n)/);
+
+/** Replace whole line ranges of `text`, numbered as the anchored read showed
+ *  them. Pure, like `planEdits`. Ranges may not overlap and apply all at once.
+ *  Each replacement keeps the line ending of the last line it replaces (none
+ *  when that was a final line without one); a trailing newline in `new` is
+ *  dropped, and newlines inside it are written in that ending. */
+export function planLineEdits(text: string, edits: LineEdit[], path: string): EditPlan {
+  if (edits.length === 0) return { ok: false, error: "no edits given" };
+  const lines = linesWithEnds(text);
+  const sorted = edits.map((e, k) => ({ ...e, k })).sort((a, b) => a.from - b.from);
+  const span = (e: LineEdit) => e.from === e.to ? `line ${e.from}` : `lines ${e.from}-${e.to}`;
+  for (const [i, e] of sorted.entries()) {
+    const tag = edits.length > 1 ? `edit ${e.k + 1} of ${edits.length}: ` : "";
+    if (!Number.isSafeInteger(e.from) || !Number.isSafeInteger(e.to) || e.from < 1 || e.to < e.from)
+      return { ok: false, error: `${tag}invalid line range ${e.from}-${e.to}` };
+    if (e.to > lines.length)
+      return { ok: false, error: `${tag}${span(e)} past the end of ${path} (${lines.length} lines)` };
+    const prev = sorted[i - 1];
+    if (prev && e.from <= prev.to)
+      return { ok: false, error: `${tag}${span(e)} overlap edit ${prev.k + 1} (${span(prev)})` };
+  }
+  const style = lineStyle(text);
+  let lineEndings: "crlf" | "lf" | undefined;
+  // Bottom-up, so earlier ranges keep their line numbers.
+  for (const e of sorted.reverse()) {
+    const last = lines[e.to - 1]!;
+    const end = last.endsWith("\r\n") ? "\r\n" : last.endsWith("\n") ? "\n" : "";
+    let body = "";
+    if (e.new) {
+      const stripped = e.new.replace(/\r?\n$/, "");
+      const eol = end || (style === "crlf" ? "\r\n" : "\n");
+      const joined = stripped.split(/\r?\n/).join(eol);
+      if (joined !== stripped) lineEndings = eol === "\r\n" ? "crlf" : "lf";
+      body = joined + end;
+    } else if (!end && e.from > 1) {
+      // Deleting the final, unterminated line leaves the line before it last;
+      // drop its ending so the file still has no final newline.
+      lines[e.from - 2] = lines[e.from - 2]!.replace(/\r?\n$/, "");
+    }
+    lines.splice(e.from - 1, e.to - e.from + 1, body);
+  }
+  return { ok: true, next: lines.join(""), replacements: edits.length, ...(lineEndings ? { lineEndings } : {}) };
 }
 
 /** Unified-ish diff of just the changed regions, with `ctx` lines of context. */
@@ -1049,23 +1304,30 @@ export function diffLines(before: string, after: string, ctx = 2): string {
 /** Apply `edits` to a remote file on every selected host: one read, one
  *  checked write. Fails loudly on zero matches, and on multiple matches unless
  *  that edit sets `all` — a silent no-op is the exact failure mode this command
- *  exists to prevent. Any failing edit means nothing is written. */
+ *  exists to prevent. Any failing edit means nothing is written. With `anchor`
+ *  (from `fleet read`) a file whose bytes changed since that read is refused;
+ *  line edits require one, since their numbers come from that read. */
 export async function editRemoteFile(
-  cfg: FleetConfig, sel: string, path: string, edits: EditSpec[],
-  opts: { wsl?: boolean; dryRun?: boolean; sudo?: boolean } = {},
+  cfg: FleetConfig, sel: string, path: string, edits: EditSpec[] | LineEdit[],
+  opts: { wsl?: boolean; dryRun?: boolean; sudo?: boolean; anchor?: string } = {},
 ): Promise<EditResult[]> {
   if (edits.length === 0) throw new Error("fleet edit: no edits given");
-  edits.forEach((e, k) => {
+  const byLine = isLineEdits(edits);
+  if (!byLine) edits.forEach((e, k) => {
     if (!e.old) throw new Error(edits.length > 1 ? `fleet edit: edit ${k + 1} has an empty "old"` : "fleet edit: --old cannot be empty");
   });
+  if (opts.anchor !== undefined) assertAnchor(opts.anchor, "fleet edit");
+  else if (byLine) throw new Error("fleet edit: line edits need --anchor from fleet read; line numbers from any other read could change the wrong lines");
   const hosts = resolveHosts(cfg, sel);
   assertFeature(hosts, "files", cfg);
   const shell: Shell = opts.wsl ? "wsl" : "auto";
   return Promise.all(hosts.map(async (h): Promise<EditResult> => {
     const base = { host: h.name, path, replacements: 0, diff: "" };
     try {
-      const { text, b64 } = await readRemoteFile(h, path, shell, { sudo: opts.sudo });
-      const plan = planEdits(text, edits, path);
+      const { text, b64, bytes } = await readRemoteFile(h, path, shell, { sudo: opts.sudo });
+      if (opts.anchor !== undefined && fileAnchor(bytes) !== opts.anchor)
+        return { ...base, ok: false, error: anchorMismatch(path) };
+      const plan = byLine ? planLineEdits(text, edits, path) : planEdits(text, edits, path);
       if (!plan.ok) return { ...base, ok: false, error: plan.error };
       // Remote edits commonly target env/config files. Unchanged neighbors can
       // contain credentials, so show only the lines that will change.
@@ -1075,6 +1337,136 @@ export async function editRemoteFile(
       };
       if (opts.dryRun) return done;
       const w = await writeRemoteFile(h, path, plan.next, b64, shell, { sudo: opts.sudo });
+      if (!w.ok) return { ...base, ok: false, error: w.stderr.trim() || `write failed (exit ${w.code})` };
+      return { ...done, anchor: fileAnchor(Buffer.from(plan.next, "utf8")) };
+    } catch (e) {
+      return { ...base, ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }));
+}
+
+/** Largest file `fleet read` returns; the anchor covers the whole file, so a
+ *  line range does not lift it. */
+export const READ_MAX_BYTES = 2 * 1024 * 1024;
+/** Lines a read returns when no end line is given. */
+export const READ_MAX_LINES = 2000;
+
+export interface ReadResult {
+  host: string; path: string;
+  /** `fileAnchor` of the whole file's bytes, whatever range was shown. */
+  anchor: string;
+  size: number;
+  /** Modification time in Unix seconds; 0 when the host could not report it. */
+  mtime: number;
+  /** Total line count, and the 1-based inclusive range in `text`. */
+  lines: number; from: number; to: number;
+  /** True when the line cap, not the request, ended the range early. */
+  truncated: boolean;
+  lineEndings: "crlf" | "lf" | "mixed" | "none";
+  finalNewline: boolean;
+  /** The exact text of lines from-to, line endings included. */
+  text: string;
+}
+
+/** Read one text file on one host with its anchor for a later `fleet edit
+ *  --anchor` or `fleet write --anchor`. Binary files (NUL bytes or invalid
+ *  UTF-8) and files over `READ_MAX_BYTES` are refused. `maxLines` caps open
+ *  ranges; pass `Infinity` to disable that cap. */
+export async function readRemoteText(
+  cfg: FleetConfig, sel: string, path: string,
+  opts: { from?: number; to?: number; wsl?: boolean; sudo?: boolean; maxLines?: number } = {},
+): Promise<ReadResult> {
+  const { from = 1, to: end, maxLines = READ_MAX_LINES } = opts;
+  if (!Number.isSafeInteger(from) || from < 1 || (end !== undefined && (!Number.isSafeInteger(end) || end < from)))
+    throw new Error(`fleet read: the line range needs 1 ≤ from ≤ to (got ${from}-${end ?? ""})`);
+  if (maxLines !== Infinity && (!Number.isSafeInteger(maxLines) || maxLines < 1))
+    throw new Error("fleet read: maxLines must be a positive safe integer or Infinity");
+  const hosts = resolveHosts(cfg, sel);
+  assertFeature(hosts, "files", cfg);
+  if (hosts.length !== 1) throw new Error(`fleet read: '${sel}' selects ${hosts.length} hosts; read one host at a time`);
+  const h = hosts[0]!;
+  const file = await readRemoteFile(h, path, opts.wsl ? "wsl" : "auto",
+    { sudo: opts.sudo, maxBytes: READ_MAX_BYTES, verb: "read" });
+  if (file.bytes.includes(0))
+    throw new Error(`${h.name}: cannot read ${path}: binary file (contains NUL bytes); use fleet cp for binary files`);
+  const all = linesWithEnds(file.text);
+  if (from > Math.max(all.length, 1))
+    throw new Error(`${h.name}: ${path} has ${all.length} lines; the range starts at line ${from}`);
+  const to = Math.min(all.length, end ?? from - 1 + maxLines);
+  return {
+    host: h.name, path, anchor: fileAnchor(file.bytes), size: file.bytes.length, mtime: file.mtime,
+    lines: all.length, from, to, truncated: end === undefined && to < all.length,
+    lineEndings: lineStyle(file.text), finalNewline: file.text.endsWith("\n"),
+    text: all.slice(from - 1, to).join(""),
+  };
+}
+
+/** Plain-text `fleet read` output, shared by the CLI and MCP: one header line
+ *  with the anchor, then `N<TAB>line` rows. A CRLF file's line-ending CRs are
+ *  hidden (edits convert newlines to match); any other CR shows as ␍. */
+export function formatRead(r: ReadResult): string {
+  const when = r.mtime ? `modified ${new Date(r.mtime * 1000).toISOString().replace(".000Z", "Z")}` : "";
+  const notes = [
+    `anchor ${r.anchor}`, `${r.size} bytes`, when,
+    r.lines ? `lines ${r.from}-${r.to} of ${r.lines}` : "empty",
+    r.lineEndings === "crlf" ? "CRLF" : r.lineEndings === "mixed" ? "mixed CRLF/LF (␍ marks CR)" : "",
+    r.lines && !r.finalNewline ? "no final newline" : "",
+  ].filter(Boolean);
+  const width = String(r.to).length;
+  const rows = linesWithEnds(r.text).map((line, i) => {
+    const content = line.replace(/\n$/, "");
+    const shown = (r.lineEndings === "crlf" ? content.replace(/\r$/, "") : content).replace(/\r/g, "␍");
+    return `${String(r.from + i).padStart(width)}\t${shown}`;
+  });
+  const more = r.truncated ? [`… lines ${r.to + 1}-${r.lines} not shown; read them with a line range`] : [];
+  return [`${r.host}:${r.path}  ${notes.join(" · ")}`, ...rows, ...more].join("\n");
+}
+
+export interface WriteResult {
+  host: string; ok: boolean; path: string;
+  /** True when the file did not exist and was created. */
+  created: boolean;
+  bytes: number;
+  /** Changed lines of a replaced file; empty for a created one. */
+  diff: string;
+  /** Set when fleet rewrote the content's newlines to match the file's style. */
+  lineEndings?: "crlf" | "lf";
+  anchor?: string;
+  error?: string;
+}
+
+/** Replace a whole remote file whose bytes still match `anchor`, or, without
+ *  one, create a file that does not exist yet. Either way the write is atomic.
+ *  Replacing a file that uses CRLF (or LF) throughout writes the content's
+ *  newlines in that style, as `fleet edit` does. */
+export async function writeRemoteText(
+  cfg: FleetConfig, sel: string, path: string, text: string,
+  opts: { anchor?: string; wsl?: boolean; sudo?: boolean } = {},
+): Promise<WriteResult[]> {
+  if (opts.anchor !== undefined) assertAnchor(opts.anchor, "fleet write");
+  const hosts = resolveHosts(cfg, sel);
+  assertFeature(hosts, "files", cfg);
+  const shell: Shell = opts.wsl ? "wsl" : "auto";
+  return Promise.all(hosts.map(async (h): Promise<WriteResult> => {
+    const base = { host: h.name, path, created: opts.anchor === undefined, bytes: 0, diff: "" };
+    try {
+      if (opts.anchor === undefined) {
+        const w = await writeRemoteFile(h, path, text, null, shell, { sudo: opts.sudo });
+        if (!w.ok) return { ...base, ok: false, error: w.stderr.trim() || `write failed (exit ${w.code})` };
+        const bytes = Buffer.from(text, "utf8");
+        return { ...base, ok: true, bytes: bytes.length, anchor: fileAnchor(bytes) };
+      }
+      const file = await readRemoteFile(h, path, shell, { sudo: opts.sudo, verb: "write" });
+      if (fileAnchor(file.bytes) !== opts.anchor) return { ...base, ok: false, error: anchorMismatch(path) };
+      const style = lineStyle(file.text);
+      const next = style === "crlf" || style === "lf" ? fitLineEndings(text, style) : text;
+      const bytes = Buffer.from(next, "utf8");
+      const done: WriteResult = {
+        ...base, ok: true, bytes: bytes.length, diff: diffLines(file.text, next, 0), anchor: fileAnchor(bytes),
+        ...(next !== text ? { lineEndings: style as "crlf" | "lf" } : {}),
+      };
+      if (next === file.text) return done;
+      const w = await writeRemoteFile(h, path, next, file.b64, shell, { sudo: opts.sudo });
       if (!w.ok) return { ...base, ok: false, error: w.stderr.trim() || `write failed (exit ${w.code})` };
       return done;
     } catch (e) {
@@ -1721,7 +2113,9 @@ export async function routeSelector(
   sel: string,
   deps: { probe?: (host: Host) => Promise<boolean>; graceMs?: number } = {},
 ): Promise<string> {
-  const probeHost = deps.probe ?? probe;
+  // Some dispatchers (including Windows streams and remote desktop) always
+  // open a new connection. Pick an endpoint that answers without a master.
+  const probeHost = deps.probe ?? (async (host: Host) => (await probeDetail(host, undefined, { fresh: true })).up);
   const cache = new Map<string, Promise<string>>();
   const resolveToken = (token: string): Promise<string> => {
     const cached = cache.get(token);
@@ -3073,22 +3467,45 @@ function cuaBin(os: Host["os"]): { prelude: string; invoke: string } {
  *  run from ssh's Session 0.
  *
  *  `Invoke-FleetCua <tool> <json>` writes the raw JSON-RPC reply and sets
- *  $LASTEXITCODE (1 on isError). When the session cannot start (a driver older
- *  than 0.28), it runs the per-call CLI instead. A session that dies mid-script
- *  is NOT retried through the CLI: the lost call may already have delivered
- *  input, and replaying it would deliver it twice. */
-export function cuWinSession(): string {
+ * $LASTEXITCODE (1 on isError). An incompatible driver can fall back to its
+ * per-call CLI at startup; a timed-out handshake does not admit fallback.
+ *  After dispatch, never replay a call whose reply was lost. */
+export function cuWinSession(timeoutMs = 25_000, expiresAt?: number): string {
   return [
     `$script:fcuP = $null; $script:fcuId = 0; $script:fcuUtf8 = New-Object System.Text.UTF8Encoding($false)`,
-    `function Write-FleetCuaLine([string]$line) { $b = $script:fcuUtf8.GetBytes($line + [char]10); $script:fcuP.StandardInput.BaseStream.Write($b, 0, $b.Length); $script:fcuP.StandardInput.BaseStream.Flush() }`,
+    `$script:fcuClock = [Diagnostics.Stopwatch]::StartNew(); $script:fcuDeadline = ${timeoutMs}; $script:fcuTimeout = $false; $script:fcuResponse = $null`,
+    ...(expiresAt === undefined ? [] : [`$script:fcuDeadline = [Math]::Min($script:fcuDeadline, ${expiresAt}L - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`]),
+    `$script:fcuReserve = 0`,
+    `function Wait-FleetCuaTask($task) {`,
+    `  $left = $script:fcuDeadline - $script:fcuReserve - $script:fcuClock.ElapsedMilliseconds`,
+    `  if ($left -le 0 -or -not $task.Wait([int]$left)) { $script:fcuTimeout = $true; throw 'cua-driver MCP request deadline elapsed' }`,
+    `}`,
+    `function Write-FleetCuaLine([string]$line) {`,
+    `  $b = $script:fcuUtf8.GetBytes($line + [char]10); $s = $script:fcuP.StandardInput.BaseStream`,
+    `  Wait-FleetCuaTask ($s.WriteAsync($b, 0, $b.Length)); Wait-FleetCuaTask ($s.FlushAsync())`,
+    `}`,
     `function Send-FleetCua([string]$method, [string]$params) {`,
-    `  $script:fcuId++; $id = $script:fcuId`,
-    `  try { Write-FleetCuaLine ('{"jsonrpc":"2.0","id":' + $id + ',"method":"' + $method + '","params":' + $params + '}') } catch { return $null }`,
-    `  while ($true) {`,
-    `    $line = $script:fcuP.StandardOutput.ReadLine()`,
-    `    if ($null -eq $line) { return $null }`,
-    `    if ($line -match ('^\\s*\\{"jsonrpc":"2\\.0","id":' + $id + '[,}]')) { return $line }`,
-    `  }`,
+    `  $script:fcuId++; $id = $script:fcuId; $script:fcuResponse = $null`,
+    `  try {`,
+    `    if ($script:fcuClock.ElapsedMilliseconds + $script:fcuReserve -ge $script:fcuDeadline) { $script:fcuTimeout = $true; return $null }`,
+    `    Write-FleetCuaLine ('{"jsonrpc":"2.0","id":' + $id + ',"method":"' + $method + '","params":' + $params + '}')`,
+    `    while ($true) {`,
+    `      $read = $script:fcuP.StandardOutput.ReadLineAsync(); Wait-FleetCuaTask $read`,
+    `      $line = $read.Result; if ($null -eq $line) { return $null }`,
+    `      try { $msg = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }`,
+    `      if ($msg.jsonrpc -ceq '2.0' -and ($msg.id -is [int] -or $msg.id -is [long]) -and $msg.id -eq $id) {`,
+    `        $hasResult = $msg.PSObject.Properties.Name -contains 'result'; $hasError = $msg.PSObject.Properties.Name -contains 'error'`,
+    `        if ($hasResult -eq $hasError -or ($hasResult -and $msg.result -isnot [pscustomobject]) -or ($hasError -and $msg.error -isnot [pscustomobject])) { return $null }`,
+    `        $script:fcuResponse = $msg; return $line`,
+    `      }`,
+    `    }`,
+    `  } catch { return $null }`,
+    `}`,
+    `function Stop-FleetCua {`,
+    `  if (-not $script:fcuP) { return }`,
+    `  try { if (-not $script:fcuTimeout) { $script:fcuP.StandardInput.Close(); $null = $script:fcuP.WaitForExit(1000) } } catch {}`,
+    `  try { if (-not $script:fcuP.HasExited) { $script:fcuP.Kill() } } catch {}`,
+    `  $script:fcuP.Dispose(); $script:fcuP = $null`,
     `}`,
     `function Start-FleetCua {`,
     `  try {`,
@@ -3100,28 +3517,47 @@ export function cuWinSession(): string {
     `    $script:fcuP = [System.Diagnostics.Process]::Start($psi)`,
     `    $null = $script:fcuP.StandardError.ReadToEndAsync()`,
     `    $init = Send-FleetCua 'initialize' '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fleet","version":"1"}}'`,
-    `    if (-not $init -or $init -notmatch '"result"') { throw 'cua-driver mcp did not initialize' }`,
+    `    if (-not $init -or -not $script:fcuResponse.result -or $script:fcuResponse.error) { throw 'cua-driver mcp did not initialize' }`,
     `    Write-FleetCuaLine '{"jsonrpc":"2.0","method":"notifications/initialized"}'`,
     `  } catch {`,
-    `    if ($script:fcuP) { try { $script:fcuP.Kill() } catch {} }`,
-    `    $script:fcuP = $null`,
+    `    Stop-FleetCua`,
     `  }`,
-    `  $script:fcuCli = -not $script:fcuP`,
+    `  $script:fcuCli = -not $script:fcuP -and -not $script:fcuTimeout`,
     `}`,
-    `function Stop-FleetCua { if ($script:fcuP) { try { $script:fcuP.StandardInput.Close(); $null = $script:fcuP.WaitForExit(2000) } catch {}; try { if (-not $script:fcuP.HasExited) { $script:fcuP.Kill() } } catch {}; $script:fcuP = $null } }`,
+    `function Invoke-FleetCuaCli([string]$tool, [string]$json) {`,
+    `  $cli = $null`,
+    `  try {`,
+    `    $psi = New-Object Diagnostics.ProcessStartInfo`,
+    `    if ($tool -cnotmatch '^[a-z][a-z0-9_]*$') { $global:LASTEXITCODE = 123; return }`,
+    `    $psi.FileName = $fcd; $psi.Arguments = $tool`,
+    `    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true`,
+    `    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true`,
+    `    $psi.StandardOutputEncoding = $script:fcuUtf8; $psi.StandardErrorEncoding = $script:fcuUtf8`,
+    `    $cli = [Diagnostics.Process]::Start($psi)`,
+    `    $stdout = $cli.StandardOutput.ReadToEndAsync(); $stderr = $cli.StandardError.ReadToEndAsync()`,
+    `    $bytes = $script:fcuUtf8.GetBytes($json + [char]10)`,
+    `    Wait-FleetCuaTask ($cli.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)); $cli.StandardInput.BaseStream.Close()`,
+    `    Wait-FleetCuaTask $stdout; Wait-FleetCuaTask $stderr`,
+    `    $left = $script:fcuDeadline - $script:fcuReserve - $script:fcuClock.ElapsedMilliseconds`,
+    `    if ($left -le 0 -or -not $cli.WaitForExit([int]$left)) { throw 'cua-driver CLI deadline elapsed' }`,
+    `    if ($stdout.Result) { Write-Output $stdout.Result }; if ($stderr.Result) { [Console]::Error.Write($stderr.Result) }`,
+    `    $global:LASTEXITCODE = $cli.ExitCode`,
+    `  } catch {`,
+    `    Write-Output 'cua-driver CLI did not finish before the desktop request deadline; its outcome is unknown'; $global:LASTEXITCODE = 124`,
+    `  } finally { if ($cli) { try { if (-not $cli.HasExited) { $cli.Kill() } } catch {}; $cli.Dispose() } }`,
+    `}`,
     `function Invoke-FleetCua([string]$tool, [string]$json) {`,
-    `  if ($script:fcuCli) {`,
-    `    $global:LASTEXITCODE = 0`,
-    `    $out = @($json | & $fcd $tool 2>&1); $ok = $?; $code = $LASTEXITCODE`,
-    `    $out | Write-Output`,
-    `    if ($null -eq $code) { $code = 0 }; if (-not $ok -and $code -eq 0) { $code = 1 }`,
-    `    $global:LASTEXITCODE = $code; return`,
+    `  if ($script:fcuClock.ElapsedMilliseconds + $script:fcuReserve -ge $script:fcuDeadline) {`,
+    `    Write-Output 'desktop request deadline elapsed before this call; it was not sent'; $global:LASTEXITCODE = 123; return`,
     `  }`,
-    `  if (-not $script:fcuP) { Write-Output 'cua-driver session closed before this call; it was not sent'; $global:LASTEXITCODE = 1; return }`,
+    `  if ($script:fcuCli) { Invoke-FleetCuaCli $tool $json; return }`,
+    `  if (-not $script:fcuP) {`,
+    `    Write-Output 'cua-driver MCP is closed before this call; it was not sent'; $global:LASTEXITCODE = 123; return`,
+    `  }`,
     `  $reply = Send-FleetCua 'tools/call' ('{"name":"' + $tool + '","arguments":' + $json + '}')`,
-    `  if ($null -eq $reply) { $script:fcuP = $null; Write-Output 'cua-driver session closed during this call; its outcome is unknown'; $global:LASTEXITCODE = 1; return }`,
+    `  if ($null -eq $reply) { Stop-FleetCua; Write-Output 'cua-driver MCP reply lost, malformed, or expired after dispatch; its outcome is unknown'; $global:LASTEXITCODE = 125; return }`,
     `  Write-Output $reply`,
-    `  $global:LASTEXITCODE = if ($reply -match '^\\s*\\{"jsonrpc":"2\\.0","id":\\d+,"error"' -or $reply -match '(?<!\\\\)"isError":\\s*true') { 1 } else { 0 }`,
+    `  $global:LASTEXITCODE = if ($script:fcuResponse.error -or $script:fcuResponse.result.isError -eq $true) { 1 } else { 0 }`,
     `}`,
     `Start-FleetCua`,
   ].join("\n");
@@ -3149,10 +3585,11 @@ function cuWinCall(tool: string, json: string, outVar = ""): string {
  *  reads this form, so a session and the CLI fallback look identical to it. */
 export function cuReplyText(body: string): string {
   const trimmed = body.trim();
-  if (!trimmed.startsWith('{"jsonrpc"')) return body;
-  let envelope: any;
+  if (!trimmed.startsWith("{") || !trimmed.includes('"jsonrpc"')) return body;
+  let envelope;
   try { envelope = JSON.parse(trimmed); } catch { return body; }
-  if (envelope?.error) return String(envelope.error.message ?? JSON.stringify(envelope.error));
+  if (envelope?.jsonrpc !== "2.0") return body;
+  if (envelope.error) return String(envelope.error.message ?? JSON.stringify(envelope.error));
   const result = envelope?.result ?? {};
   if (result.structuredContent && typeof result.structuredContent === "object")
     return JSON.stringify(result.structuredContent, null, 2);
@@ -3165,8 +3602,8 @@ export function cuReplyText(body: string): string {
 
 // Inline image transfer: a capture's bytes ride back base64-encoded in the same
 // ssh stdout, instead of costing an scp pull plus a cleanup exec per image.
-const B64_SENTINEL = "__FLEET_B64__";
-const B64_END = "__FLEET_B64END__";
+export const B64_SENTINEL = "__FLEET_B64__";
+export const B64_END = "__FLEET_B64END__";
 
 /** Remote lines that print one capture file base64-encoded under `tag`, then
  *  delete it. Nothing is printed when the file is missing or empty, so a failed
@@ -3395,7 +3832,7 @@ export function cuInstallCmd(os: Host["os"], pin: CuInstallerPin = CUA_INSTALLER
       `  $fleetCuaBytes.Position=0`,
       `  $fleetCuaGot=(Get-FileHash -InputStream $fleetCuaBytes -Algorithm SHA256).Hash.ToLowerInvariant()`,
       `  if ($fleetCuaGot -ne '${pin.sha256}') { throw "cua-driver installer at ${where} has sha256 $fleetCuaGot, expected ${pin.sha256}; refusing to run it" }`,
-      `  "fleet: cua-driver installer ${where} verified; installing cua-driver ${pin.driverVersion}"`,
+      `  "fleet: installer source ${where} verified; installing cua-driver release ${pin.driverVersion}"`,
       `  $env:CUA_DRIVER_RS_VERSION='${pin.driverVersion}'`,
       // A child process, so the installer's own `exit 1` reaches $LASTEXITCODE
       // and $PSScriptRoot points at the verified helpers beside it.
@@ -3424,7 +3861,7 @@ export function cuInstallCmd(os: Host["os"], pin: CuInstallerPin = CUA_INSTALLER
     `  echo "fleet: cua-driver installer at ${where} has sha256 \${fleet_cua_got:-unknown}, expected ${pin.sha256}; refusing to run it" >&2`,
     `  exit 1`,
     `fi`,
-    `echo "fleet: cua-driver installer ${where} verified; installing cua-driver ${pin.driverVersion}"`,
+    `echo "fleet: installer source ${where} verified; installing cua-driver release ${pin.driverVersion}"`,
     `CUA_DRIVER_RS_VERSION=${pin.driverVersion} /bin/bash "$fleet_cua_dir/install.sh" || exit $?`,
   ].join("\n");
   if (os !== "linux") return {
@@ -3636,11 +4073,12 @@ export interface CuOpenResult extends CuResult {
   window?: CuWindowInfo;
   /** The name to pass as TARGET to later commands. */
   targetName?: string;
+  /** Why Fleet could not identify a window, independently of launch success. */
+  windowReason?: string;
 }
 
-/** Start an app, or open a URL in one (or in the default browser), then name
- *  the window to address next: a window that appeared, else the launched
- *  process's largest window, since a running browser opens a tab in place. */
+/** Start an app and return an exact window of the reported process, never a
+ *  coincidentally new window from another app. */
 export async function cuOpen(
   cfg: FleetConfig, sel: string, app: string | undefined, url: string | undefined,
   opts: { waitMs?: number } = {},
@@ -3650,28 +4088,63 @@ export async function cuOpen(
   const snapshot = deps.snapshot ?? cuSnapshot;
   const browser = !app || /^(browser|default|default browser)$/i.test(app.trim());
   if (browser && !url) throw new Error("open needs an app, a URL, or both");
+  const waitMs = opts.waitMs ?? 6000;
+  if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 2_147_483_647)
+    throw new Error("--wait must be an integer from 0 to 2147483647 milliseconds");
   const args: Record<string, unknown> = url
     ? (browser ? { urls: [url] } : { name: app, additional_arguments: [url] })
     : { name: app };
   const what = url ? `${url}${browser ? "" : ` in ${app}`}` : app!;
-  const before = new Set((await snapshot(cfg, sel)).windows.map((w) => w.window_id));
+  const observe = async (timeoutMs: number) => {
+    const expiry = Promise.withResolvers<undefined>();
+    const timer = setTimeout(expiry.resolve, timeoutMs, undefined);
+    try {
+      const snap = await Promise.race([
+        snapshot(cfg, sel, { exec: (host, command, shell, opts) => exec(host, command, shell, { ...opts, timeoutMs }) }),
+        expiry.promise,
+      ]);
+      return snap?.result.ok ? snap.windows : undefined;
+    } catch { return undefined; }
+    finally { clearTimeout(timer); }
+  };
+  const before = await observe(Math.min(waitMs || 5000, 5000));
   const launched = await run(cfg, sel, ["launch_app", JSON.stringify(args)]);
   if (!launched.result.ok) return { ...launched, what };
-  let pid: number | undefined;
-  try { pid = Number(extractJson(launched.result.stdout)?.pid) || undefined; } catch { /* no pid in the reply */ }
-  const deadline = Date.now() + (opts.waitMs ?? 6000);
-  let snap: CuSnapshot | undefined;
-  for (;;) {
-    snap = await snapshot(cfg, sel);
-    const usable = snap.windows.filter((w) => w.on_screen && !w.minimized && w.width > 1 && w.height > 1
-      && !/^cua-driver/i.test(w.app_name ?? ""));
-    const fresh = usable.filter((w) => !before.has(w.window_id));
-    const own = pid ? usable.filter((w) => w.pid === pid) : [];
-    const window = [...(fresh.length ? fresh : own)].sort((a, b) => b.width * b.height - a.width * a.height)[0];
-    if (window) return { ...launched, what, window, targetName: window.title || String(window.pid) };
-    if (Date.now() > deadline) return { ...launched, what };
-    await (deps.sleep ?? Bun.sleep)(250);
+  let launch: unknown;
+  try { launch = extractJson(launched.result.stdout); } catch { /* launch produced no identity */ }
+  const pid = Number(launch && typeof launch === "object" && "pid" in launch ? launch.pid : undefined);
+  if (!Number.isSafeInteger(pid) || pid <= 0)
+    return { ...launched, what, windowReason: "the driver did not identify the launched process" };
+  if (!before) return { ...launched, what, windowReason: "could not establish which windows existed before launch" };
+  const old = new Set(before.filter((w) => w.pid === pid).map((w) => w.window_id));
+  const visible = (windows: CuWindowInfo[]) => windows.filter((w) => w.pid === pid
+    && w.window_id > 0 && w.on_screen && !w.minimized && w.width > 1 && w.height > 1);
+  let latest: CuWindowInfo[] = [];
+  if (launch && typeof launch === "object" && "windows" in launch && Array.isArray(launch.windows)) {
+    latest = visible(launch.windows.flatMap((raw: unknown) => {
+      const window = normalizeWindow(raw, pid);
+      return window ? [window] : [];
+    }));
   }
+
+  const deadline = performance.now() + waitMs;
+  for (;;) {
+    const fresh = latest.filter((w) => !old.has(w.window_id));
+    if (fresh.length > 1) return { ...launched, what, windowReason: `process ${pid} opened multiple new windows` };
+    const window = fresh[0];
+    if (window) return { ...launched, what, window, targetName: `w${window.window_id}` };
+    const left = Math.floor(deadline - performance.now());
+    if (left <= 0) break;
+    const after = await observe(left);
+    if (!after || performance.now() >= deadline) { latest = []; break; }
+    latest = visible(after);
+    if (latest.some((w) => !old.has(w.window_id))) continue;
+    const remaining = deadline - performance.now();
+    if (remaining > 0) await (deps.sleep ?? Bun.sleep)(Math.min(250, remaining));
+  }
+  const reactivated = latest.length === 1 && old.size === 1 ? latest[0] : undefined;
+  if (reactivated) return { ...launched, what, window: reactivated, targetName: `w${reactivated.window_id}` };
+  return { ...launched, what, windowReason: `no unambiguous visible window of process ${pid} was observed within ${waitMs} ms` };
 }
 
 /** Self-documenting cua-driver tool list, with an optional case-insensitive
@@ -3941,6 +4414,8 @@ export interface CuWindowInfo {
  *  names identically and the matching is unit-testable without a host. */
 export interface CuSnapshot {
   apps: CuApp[]; windows: CuWindowInfo[]; maxImageDimension: number; result: ExecResult;
+  /** A host timestamp sampled before the controller finished receiving this snapshot. */
+  clock?: { hostMs: number; receivedAt: number };
 }
 
 export interface CuCaptureSize { width: number; height: number; scale: number }
@@ -3964,11 +4439,12 @@ export interface CuTarget {
   capture: CuCaptureSize;
 }
 
-function normalizeWindow(raw: any): CuWindowInfo | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const b = raw.bounds && typeof raw.bounds === "object" ? raw.bounds : raw;
+function normalizeWindow(value: unknown, fallbackPid?: number): CuWindowInfo | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const raw = value as Record<string, unknown>;
+  const b = raw.bounds && typeof raw.bounds === "object" ? raw.bounds as Record<string, unknown> : raw;
   const id = Number(raw.window_id);
-  const pid = Number(raw.pid);
+  const pid = Number(raw.pid ?? fallbackPid);
   if (!Number.isFinite(id) || !Number.isFinite(pid)) return undefined;
   const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
   return {
@@ -4017,18 +4493,34 @@ export async function cuSnapshot(
   // Direct calls, deliberately: their output goes straight to ssh's stdout. On
   // Windows, capturing or redirecting a cua-driver call's output costs ~600 ms
   // more per call; left uncaptured, each of these costs tens of milliseconds.
-  const cmd = [prelude, `${invoke} list_apps`, mark, `${invoke} list_windows`, mark, `${invoke} get_config`]
+  const listWindows = win
+    ? `$global:LASTEXITCODE=0; ${invoke} list_windows; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`
+    : `${invoke} list_windows || exit $?`;
+  const clockSample = win ? `[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()` : `date +%s`;
+  const cmd = [prelude, `${invoke} list_apps`, mark, listWindows, mark, `${invoke} get_config`, mark, clockSample]
     .join("\n");
   const result = await (deps.exec ?? exec)(host, cmd, win ? "powershell" : "bash");
+  const receivedAt = performance.now();
   if (!result.ok) return { apps: [], windows: [], maxImageDimension: 0, result };
 
-  const [appsRaw = "", windowsRaw = "", configRaw = ""] = result.stdout.split(SEP_SENTINEL);
+  const [appsRaw = "", windowsRaw = "", configRaw = "", clockRaw = ""] = result.stdout.split(SEP_SENTINEL);
   const safe = <T>(fn: () => T, fallback: T): T => { try { return fn(); } catch { return fallback; } };
   const appData = safe(() => extractJson(appsRaw), null);
   const apps: CuApp[] = Array.isArray(appData) ? appData : appData?.apps ?? [];
-  const windows = safe(() => parseCuWindows(extractJson(windowsRaw)), []);
+  const windowData: unknown = safe(() => extractJson(windowsRaw), undefined);
+  const windowRows = Array.isArray(windowData) ? windowData : windowData && typeof windowData === "object"
+    && !("error" in windowData && windowData.error) && !cuReplyRefusal(windowsRaw)
+    ? ("windows" in windowData ? windowData.windows : "_legacy_windows" in windowData ? windowData._legacy_windows : undefined)
+    : undefined;
+  const windows = parseCuWindows(windowRows);
+  if (!Array.isArray(windowRows) || windows.length !== windowRows.length || windows.some((w) => w.pid <= 0 || w.window_id <= 0)) {
+    return { apps, windows: [], maxImageDimension: 0, result: { ...result, ok: false, code: 1,
+      stderr: [result.stderr, "cua-driver did not return a valid window inventory"].filter(Boolean).join("\n") } };
+  }
   const maxImageDimension = safe(() => Number(extractJson(configRaw)?.max_image_dimension) || 0, 0);
-  return { apps, windows, maxImageDimension, result };
+  const sampled = /^\d+$/.test(clockRaw.trim()) ? Number(clockRaw.trim()) : 0;
+  const clock = sampled > 0 && Number.isSafeInteger(sampled) ? { hostMs: sampled * (win ? 1 : 1000), receivedAt } : undefined;
+  return { apps, windows, maxImageDimension, result, clock };
 }
 
 /** Match key for a process/app name: case- and extension-insensitive, so
@@ -4475,6 +4967,8 @@ export interface CuActResult extends CuResult {
   region?: CuRegion;
   /** Why the driver says the input was refused or not delivered. */
   refusal?: string;
+  /** The request may have arrived, but the driver did not confirm it. */
+  unconfirmed?: true;
   /** The addressed control's value read back after set_value / type_text, when
    *  the pixels alone could not confirm the input. */
   valueAfter?: string | null;
@@ -4504,6 +4998,8 @@ export interface CuInputOptions {
   imageOut?: string;
   space?: "window" | "screen";
   point?: { x: number; y: number; space?: "window" | "screen" };
+  /** The window size the caller's pixels were read at; another size refuses before any input. */
+  expectSize?: { width: number; height: number; pid?: number; capture?: { width: number; height: number } };
   /** Address a control by accessibility instead of by pixel. */
   element?: CuElementLocator;
   /** Address a click by a Cua Perception region of a fresh capture. */
@@ -4535,6 +5031,33 @@ function cuInputPayload(target: CuTarget, payload: Record<string, unknown>, opts
   return { ...full, pid: target.pid, window_id: target.window.window_id };
 }
 
+interface CuRequestDeadline { end: number; hostExpiresAt?: number }
+
+function cuRequestDeadline(ms: number): CuRequestDeadline {
+  return { end: performance.now() + ms };
+}
+
+function cuSetHostCutoff(deadline: CuRequestDeadline, clock: CuSnapshot["clock"]): void {
+  // The host sampled its own clock before we finished receiving the reply.
+  // Adding only the time remaining at receipt is conservative even with a
+  // fixed clock offset. The remote run converts this cutoff to monotonic time.
+  if (clock) deadline.hostExpiresAt = Math.floor(clock.hostMs + deadline.end - clock.receivedAt - 1000);
+}
+
+function cuExecWithin(deadline: CuRequestDeadline, run: typeof exec = exec): typeof exec {
+  return (host, command, shell, opts) => {
+    const left = Math.floor(deadline.end - performance.now());
+    if (left <= 0) throw new Error("desktop request deadline elapsed before dispatch; no input sent");
+    return run(host, command, shell, { ...opts, timeoutMs: Math.min(opts?.timeoutMs ?? left, left) });
+  };
+}
+
+function cuSettleMs(opts: CuInputOptions): number {
+  const settle = opts.settleMs ?? 400;
+  if (!Number.isInteger(settle) || settle < 0 || settle > 10000) throw new Error("settleMs must be an integer from 0 to 10000");
+  return settle;
+}
+
 /** Run one input action against an exact (pid, window_id) and report what the
  *  window's pixels did.
  *
@@ -4553,27 +5076,117 @@ export async function cuAct(
 ): Promise<CuActResult> {
   const host = resolveHosts(cfg, sel)[0]!;
   assertFeature([host], "cu", cfg);
+  if (host.os === "windows" && (opts.element?.token || ["element_index", "element_token", "snapshot_id"].some((key) => Object.hasOwn(payload ?? {}, key))))
+    throw new Error("Windows verified actions cannot use a saved element handle; use --label (and --role or --nth if needed)");
   if (opts.region) validateRegionLocator(opts.region);
-  const { target } = await cuResolveTarget(cfg, sel, query, { snapshot: deps.snapshot, exec: deps.exec });
-  if (opts.region) return cuConfirmClosed(cfg, sel, await cuActOnRegion(host, target, tool, payload, opts, deps), deps);
+  cuSettleMs(opts);
+  const deadline = cuRequestDeadline(35_000);
+  const bounded = { ...deps, deadline, exec: cuExecWithin(deadline, deps.exec) };
+  const { target, snapshot } = await cuResolveTarget(cfg, sel, query, bounded);
+  const { width, height } = target.window;
+  if (opts.expectSize && (opts.expectSize.width !== width || opts.expectSize.height !== height))
+    throw new Error(`the window is now ${width}x${height}, not ${opts.expectSize.width}x${opts.expectSize.height}; take a new image. No input sent.`);
+  if (opts.expectSize) {
+    const { pid, capture } = opts.expectSize;
+    // `target.capture` is predicted and can round one pixel away from the real image.
+    const rescaled = capture && (Math.abs(capture.width - target.capture.width) > 1 || Math.abs(capture.height - target.capture.height) > 1);
+    if ((pid !== undefined && pid !== target.pid) || rescaled)
+      throw new Error("The window owner or capture scale changed. Take a new image. No input sent.");
+    const blocker = target.blockers.find(w => overlaps(target.window, w));
+    if (blocker) throw new Error(`Window w${blocker.window_id} covers the target. Inspect it first. No input sent.`);
+  }
+  cuSetHostCutoff(deadline, snapshot.clock);
+  if (opts.region) return cuConfirmClosed(cfg, sel, await cuActOnRegion(host, target, tool, payload, opts, bounded), bounded);
   let element: CuElement | undefined;
+  let readElements: typeof cuElements | undefined;
   if (opts.element) {
+    readElements = deps.elements ?? ((cfg, sel, query, options, lookup) =>
+      cuElements(cfg, sel, query, options, { ...lookup, run: (cfg, sel, args) => cuRun(cfg, sel, args, undefined, { exec: bounded.exec }) }));
     if (opts.point || ["x", "y", "element_index", "element_token"].some((key) => Object.hasOwn(payload ?? {}, key)))
       throw new Error("address the control by element or by x,y — not both");
+    if (host.os === "windows") {
+      validateNamedElement(opts.element);
+      const full = cuInputPayload(target, payload, opts);
+      const input = { prelude: CU_WIN_ELEMENT, invoke: cuWinNamedCall(tool, full, opts.element), single: true };
+      const acted = await cuActOnTarget(host, target, tool, full, opts, bounded, input);
+      const confirmed = await cuConfirmClosed(cfg, sel, acted, bounded);
+      return cuConfirmByValue(cfg, sel, query, tool, payload, confirmed, opts.element, readElements);
+    }
     // A token needs no lookup; a label costs one tree read, projected host-side.
     element = opts.element.token && !opts.element.label && !opts.element.role
       ? { index: -1, token: opts.element.token, role: "", label: "", actions: [] }
-      : cuPickElement((await (deps.elements ?? cuElements)(cfg, sel, query,
-        { filter: opts.element.label }, { target })).elements, opts.element);
+      : cuPickElement((await readElements(cfg, sel, query, { filter: opts.element.label }, { target })).elements, opts.element);
     if (!element.token) throw new Error(`element #${element.index} has no element_token; update cua-driver`);
     payload = { ...payload, element_token: element.token };
   }
   const full = cuInputPayload(target, payload, opts);
-  let result = await cuActOnTarget(host, target, tool, full, opts, deps,
-    element && element.index >= 0 && host.os !== "windows" ? elementSessionInput(tool, full, element) : undefined);
-  result = await cuConfirmClosed(cfg, sel, result, deps);
+  let result = await cuActOnTarget(host, target, tool, full, opts, bounded,
+    element && element.index >= 0 ? elementSessionInput(tool, full, element) : undefined);
+  result = await cuConfirmClosed(cfg, sel, result, bounded);
   if (!element || element.index < 0) return result;
-  return cuConfirmByValue(cfg, sel, query, tool, payload, { ...result, element }, opts.element!, deps.elements);
+  return cuConfirmByValue(cfg, sel, query, tool, payload, { ...result, element }, opts.element!, readElements);
+}
+
+function validateNamedElement(loc: CuElementLocator): void {
+  if (!loc.label?.trim() && !loc.role?.trim()) throw new Error("an element needs a label or a role");
+  if (loc.nth !== undefined && (!Number.isInteger(loc.nth) || loc.nth < 1)) throw new Error("--nth must be a positive integer");
+}
+
+const CU_ELEMENT_MARKER = "__FLEET_ELEMENT__";
+
+// A Windows bitmap observation also publishes an empty snapshot and replaces
+// the control cache. Resolve the label *after* the before-capture, and don't
+// publish another observation between the tree and the action.
+const CU_WIN_ELEMENT = String.raw`
+function Write-FleetElementRefusal($code, $message) {
+  Write-Output (@{status='refused'; refusal=@{code=$code; message=$message}} | ConvertTo-Json -Depth 4 -Compress)
+  $global:LASTEXITCODE = 1
+}
+function Get-FleetWindowTree($target) {
+  if ($script:fcuCli -or -not $script:fcuP) { throw 'a live cua-driver MCP session is required' }
+  $argsJson = @{pid=$target.pid; window_id=$target.window_id; include_screenshot=$false} | ConvertTo-Json -Compress
+  $reply = Invoke-FleetCua 'get_window_state' $argsJson
+  if ($LASTEXITCODE -ne 0) { throw ($reply -join [Environment]::NewLine) }
+  $state = $reply | ConvertFrom-Json -ErrorAction Stop
+  if ($state.error -or $state.result.isError -or -not $state.result.structuredContent) { throw 'no structured tree in the driver reply' }
+  return $state.result.structuredContent
+}
+function Find-FleetElement($state, $locator) {
+  $label = ([string]$locator.label).Trim()
+  $role = ([string]$locator.role).Trim() -creplace '^AX(?=[A-Z])', ''
+  $rows = @($state.elements | Where-Object { $null -ne $_.element_index })
+  $pool = @($rows | Where-Object {
+    -not $role -or ( ([string]$_.role).Trim() -creplace '^AX(?=[A-Z])', '' ).Equals($role, [StringComparison]::OrdinalIgnoreCase)
+  })
+  if ($label) {
+    $exact = @($pool | Where-Object { ([string]$_.label).Trim().Equals($label, [StringComparison]::OrdinalIgnoreCase) })
+    if ($exact.Count) { $pool = $exact }
+    else { $pool = @($pool | Where-Object { ([string]$_.label).IndexOf($label, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
+  }
+  if (-not $pool.Count) { throw "no element matches label '$label' and role '$role'" }
+  if ($null -ne $locator.nth) {
+    if ($locator.nth -gt $pool.Count) { throw ('--nth must be from 1 to ' + $pool.Count) }
+    return $pool[$locator.nth - 1]
+  }
+  if ($pool.Count -eq 1) { return $pool[0] }
+  $choices = @($pool | Select-Object -First 12 | ForEach-Object { "  #$($_.element_index) $($_.role) '$($_.label)'" })
+  throw (($pool.Count.ToString() + ' elements match; pass --role or --nth N:') + [Environment]::NewLine + ($choices -join [Environment]::NewLine))
+}
+function Invoke-FleetNamedInput([string]$encoded) {
+  $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)) | ConvertFrom-Json
+  try { $state = Get-FleetWindowTree $request.payload }
+  catch { Write-FleetElementRefusal 'tree_unavailable' ('could not read the target controls; nothing was sent: ' + $_.Exception.Message); return }
+  try { $pick = Find-FleetElement $state $request.locator }
+  catch { Write-FleetElementRefusal 'element_lookup_failed' ($_.Exception.Message + '; nothing was sent'); return }
+  if (-not $pick.element_token) { Write-FleetElementRefusal 'element_token_unavailable' 'the selected control has no token; nothing was sent'; return }
+  $request.payload | Add-Member -NotePropertyName element_token -NotePropertyValue $pick.element_token
+  if ($request.reportElement) { Write-Output ('__FLEET_ELEMENT__' + ($pick | ConvertTo-Json -Depth 16 -Compress)) }
+  Invoke-FleetCua $request.tool ($request.payload | ConvertTo-Json -Depth 100 -Compress)
+}`;
+
+function cuWinNamedCall(tool: string, payload: Record<string, unknown>, locator: CuElementLocator, reportElement = true): string {
+  const encoded = Buffer.from(JSON.stringify({ tool, payload, locator, reportElement })).toString("base64");
+  return `Invoke-FleetNamedInput '${encoded}'`;
 }
 
 /** On macOS (and Linux) the driver honours an element token only inside the
@@ -4584,50 +5197,64 @@ export async function cuAct(
  *  the resolve found it. It prints the tool's JSON-RPC reply as-is; a control
  *  that is gone comes back as a refusal and nothing is sent. */
 const ELEMENT_PY = String.raw`
-import base64, json, subprocess, sys
+import base64, json, os, subprocess, sys, threading, time
 fcd, cfg = sys.argv[1], json.loads(base64.b64decode(sys.argv[2]).decode())
 def refuse(code, message):
     print(json.dumps({"status": "refused", "refusal": {"code": code, "message": message}})); sys.exit(1)
+deadline = float(os.environ["FLEET_CU_DISPATCH_UNTIL"])
+def expired(): return time.monotonic() >= deadline
+def refuse_deadline(): refuse("deadline_elapsed", "desktop request deadline elapsed before input; no input sent")
+if expired(): refuse_deadline()
 sock = None
 try:
-    for line in subprocess.run([fcd, "status"], capture_output=True, text=True, timeout=20).stdout.splitlines():
+    for line in subprocess.run([fcd, "status"], capture_output=True, text=True, timeout=min(20, max(0.001, deadline-time.monotonic()))).stdout.splitlines():
         if line.strip().startswith("socket:"): sock = line.split(":", 1)[1].strip(); break
 except Exception: pass
+if expired(): refuse_deadline()
 argv = [fcd, "mcp"] + (["--socket", sock] if sock else [])
 p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+watchdog = threading.Timer(max(0, deadline-time.monotonic()), p.kill)
+watchdog.daemon = True
+watchdog.start()
 n = [0]
-def call(method, params):
+${CU_PY_READ_RPC}
+def call(method, params, mutation=False):
     n[0] += 1
-    p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": n[0], "method": method, "params": params}) + "\n").encode()); p.stdin.flush()
-    while True:
-        line = p.stdout.readline()
-        if not line: return None, None
-        try: m = json.loads(line)
-        except ValueError: continue
-        if m.get("id") == n[0]: return m, line.decode().strip()
+    message = (json.dumps({"jsonrpc":"2.0", "id":n[0], "method":method, "params":params}) + "\n").encode()
+    if mutation and expired(): refuse_deadline()
+    try: p.stdin.write(message); p.stdin.flush()
+    except OSError: return None, None
+    return read_rpc_reply(p.stdout, n[0], method)
 init, _ = call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fleet", "version": "1"}})
+if expired(): refuse_deadline()
 if not init or "result" not in init: p.kill(); refuse("session_unavailable", "cua-driver mcp did not initialize")
 p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'); p.stdin.flush()
 want = cfg["element"]
 read = {"pid": cfg["args"]["pid"], "window_id": cfg["args"]["window_id"], "include_screenshot": False}
 if want.get("label"): read["query"] = want["label"]
 state, _ = call("tools/call", {"name": "get_window_state", "arguments": read})
+if expired(): refuse_deadline()
 sc = ((state or {}).get("result") or {}).get("structuredContent") or {}
 def center(e):
     f = e.get("frame") or {}
     return (f.get("x", 0) + f.get("w", 0) / 2, f.get("y", 0) + f.get("h", 0) / 2)
 wc = center(want)
 same = [e for e in sc.get("elements") or [] if e.get("role") == want.get("role") and (e.get("label") or "") == (want.get("label") or "")]
-if not same or not sc.get("snapshot_id"): p.kill(); refuse("element_not_found", "the control is no longer in the window; nothing was sent")
+if not same: p.kill(); refuse("element_not_found", "the control is no longer in the window; nothing was sent")
 pick = min(same, key=lambda e: (center(e)[0] - wc[0]) ** 2 + (center(e)[1] - wc[1]) ** 2)
-args = {k: v for k, v in cfg["args"].items() if k != "element_token"}
-args.update({"element_index": pick["element_index"], "snapshot_id": sc["snapshot_id"]})
-reply, raw = call("tools/call", {"name": cfg["tool"], "arguments": args})
-try: p.stdin.close(); p.wait(3)
-except Exception: pass
-if raw is None: refuse("session_unavailable", "the session closed during the action; its outcome is unknown")
+if not pick.get("element_token"): p.kill(); refuse("element_token_unavailable", "the selected control has no token; nothing was sent")
+args = cfg["args"]
+args.pop("snapshot_id", None)
+args["element_token"] = pick["element_token"]
+reply, raw = call("tools/call", {"name": cfg["tool"], "arguments": args}, mutation=True)
+received_in_time = not expired()
+try: p.stdin.close(); p.wait(1)
+except (OSError, subprocess.TimeoutExpired): p.kill()
+watchdog.cancel()
+if raw is None or not received_in_time:
+    print(json.dumps({"execution_state":"unknown", "message":"the driver did not acknowledge the input; inspect the window before issuing more input"})); sys.exit(125)
 print(raw)
-sys.exit(1 if (reply.get("result") or {}).get("isError") else 0)
+sys.exit(1 if reply.get("error") or (reply.get("result") or {}).get("isError") else 0)
 `;
 
 function elementSessionInput(tool: string, full: Record<string, unknown>, element: CuElement): { prelude: string; invoke: string; single: boolean } {
@@ -4637,7 +5264,7 @@ function elementSessionInput(tool: string, full: Record<string, unknown>, elemen
     prelude: [
       `_fleet_element() {`,
       `  command -v python3 >/dev/null 2>&1 || { echo '{"status":"refused","refusal":{"code":"python3_missing","message":"python3 is required for a label-addressed action"}}'; return 1; }`,
-      `  python3 -c ${shellQuote(ELEMENT_PY, "linux")} "$fcd" '${cfg}'`,
+      `  FLEET_CU_DISPATCH_UNTIL="$_fleet_dispatch_until" python3 -c ${shellQuote(ELEMENT_PY, "linux")} "$fcd" '${cfg}'`,
       `}`,
     ].join("\n"),
     invoke: "_fleet_element",
@@ -4652,7 +5279,7 @@ function elementSessionInput(tool: string, full: Record<string, unknown>, elemen
  *  failed parse or pick sends no input and throws. */
 async function cuActOnRegion(
   host: Host, target: CuTarget, tool: string, payload: Record<string, unknown>,
-  opts: CuInputOptions, deps: { exec?: typeof exec; deliver?: typeof deliverImage },
+  opts: CuInputOptions, deps: { exec?: typeof exec; deliver?: typeof deliverImage; deadline: CuRequestDeadline },
 ): Promise<CuActResult> {
   if (!["click", "right_click", "double_click"].includes(tool))
     throw new Error("a region addresses click, right_click, and double_click only");
@@ -4669,13 +5296,18 @@ async function cuActOnRegion(
     : { prelude: [
         `_fleet_regions() {`,
         `  command -v python3 >/dev/null 2>&1 || { echo '${PV_SENTINEL}error|{"code":"session_unavailable","message":"python3 is required for perception"}'; return 3; }`,
-        `  python3 -c ${shellQuote(REGION_PY, host.os)} "$fcd" '${config}'`,
+        `  FLEET_CU_DISPATCH_UNTIL="$_fleet_dispatch_until" python3 -c ${shellQuote(REGION_PY, host.os)} "$fcd" '${config}'`,
         `}`,
       ].join("\n"), invoke: "_fleet_regions" };
   const r = await cuActOnTarget(host, target, tool, args, opts, deps, input);
   const events = parseRegionEvents(r.driverOutput);
   const parsed = events.regions;
   const fail = (message: string): never => { throw new Error(message + (r.result.stderr ? `\n${r.result.stderr}` : "")); };
+  if (events.error?.code === "session_lost" || (r.unconfirmed && !events.click)) {
+    const reason = events.error ? regionFailure(events.error, host.name)
+      : "the click outcome is unknown; inspect the window before sending more input";
+    return cuApplyInputReceipt({ ...r, region: events.pick?.region }, { kind: "unconfirmed", reason });
+  }
   if (events.error) fail(regionFailure(events.error, host.name));
   if (!parsed) fail("the perception parse did not report; nothing was clicked" + (r.driverOutput ? `:\n${r.driverOutput}` : ""));
   if (!("regions" in parsed!)) fail(regionFailure(parsed as CuRegionError, host.name));
@@ -4686,15 +5318,14 @@ async function cuActOnRegion(
     fail(`the region pick was refused on the host (${events.pick?.error ?? "no pick reported"}); nothing was clicked`);
   }
   const region = events.pick!.region!;
-  const driverOutput = events.click === undefined ? "" : cuReplyText(events.click).trim();
-  const refusal = events.click === undefined ? undefined : cuReplyRefusal(driverOutput);
-  let result: ExecResult = { ...r.result, stdout: driverOutput };
-  if (refusal && result.ok) result = { ...result, ok: false, code: 1, stderr: [result.stderr, refusal].filter(Boolean).join("\n") };
-  if (events.click === undefined) result = { ...result, ok: false, code: result.code || 1,
-    stderr: [result.stderr, "the click did not report; inspect the window before sending more input"].filter(Boolean).join("\n") };
+  const wire = events.click;
+  const driverOutput = wire === undefined ? "" : cuReplyText(wire).trim();
+  const receipt = wire === undefined
+    ? { kind: "unconfirmed" as const, reason: "the click did not report; inspect the window before sending more input" }
+    : cuInputReceipt(wire);
   const captureId = (events.capture as { capture_id?: string } | undefined)?.capture_id;
-  return { ...r, region, driverOutput, result, ...(refusal ? { refusal } : {}),
-    payload: { ...args, x: region.center.x, y: region.center.y, ...(captureId ? { capture_id: captureId } : {}) } };
+  return cuApplyInputReceipt({ ...r, region, driverOutput, result: { ...r.result, stdout: driverOutput },
+    payload: { ...args, x: region.center.x, y: region.center.y, ...(captureId ? { capture_id: captureId } : {}) } }, receipt);
 }
 
 function regionFailure(error: CuRegionError, host: string): string {
@@ -4733,6 +5364,7 @@ async function cuConfirmByValue(
 ): Promise<CuActResult> {
   const text = tool === "set_value" ? payload.value : tool === "type_text" ? payload.text : undefined;
   const toggle = tool === "click" && r.element?.actions.includes("toggle") && typeof r.element.selected === "boolean";
+  if (r.unconfirmed) return r;
   if (!r.element) return r;
   if (toggle) return cuConfirmToggle(cfg, sel, query, r, loc, elements);
   if (typeof text !== "string" || !text.trim() || (r.effect === "changed" && !r.refusal)) return r;
@@ -4787,20 +5419,28 @@ export const CU_BATCH_TOOLS = [
   "click", "right_click", "double_click", "drag", "scroll", "press_key", "hotkey", "type_text", "set_value", "invoke_menu",
 ] as const;
 
-export interface CuBatchAction {
+export type CuBatchAction = {
   tool: typeof CU_BATCH_TOOLS[number];
   args?: Record<string, unknown>;
   space?: "window" | "screen";
+  element?: Omit<CuElementLocator, "token">;
   delayMs?: number;
-}
+} | {
+  tool: "verify_state";
+  args: { expect: unknown[]; timeout_ms?: number; stable_samples?: number };
+  space?: never;
+  element?: never;
+  delayMs?: never;
+};
 
 export interface CuBatchStep {
   index: number;
   tool: string;
   payload: Record<string, unknown>;
-  status: "completed" | "failed" | "not_run" | "unconfirmed";
+  status: "completed" | "verified" | "failed" | "not_run" | "unconfirmed";
   code: number | null;
   driverOutput: string;
+  refusal?: string;
 }
 
 export interface CuBatchResult extends CuResult {
@@ -4811,47 +5451,120 @@ export interface CuBatchResult extends CuResult {
   actions: CuBatchStep[];
 }
 
+// Legacy Cua CLI tool successes are emitted with a checkmark; arbitrary text
+// and empty output are not proof of acknowledgement.
+const CU_LEGACY_INPUT_ACK = String.raw`^✅\s+\S`;
+
 function cuBatchReplyCheck(os: Host["os"]): string {
   if (os === "windows") return [
-    "function Test-FleetInputRefusal($body) {",
+    "function Test-FleetSatisfied($body) {",
     "  try { $reply = $body | ConvertFrom-Json -ErrorAction Stop } catch { return $false }",
+    "  if ($reply.jsonrpc -eq '2.0') { return $reply.result.structuredContent.status -ceq 'satisfied' }",
+    "  return $reply.status -ceq 'satisfied'",
+    "}",
+    "function Test-FleetInputRefusal($body) {",
+    `  try { $reply = $body | ConvertFrom-Json -ErrorAction Stop } catch { return $body.TrimStart() -match '${CU_FOREGROUND_REFUSAL}' }`,
     "  if ($reply.jsonrpc -and $reply.error) { return $true }",
     "  if ($reply.jsonrpc -and $reply.result) { $reply = $reply.result }",
     "  if ($reply.isError -eq $true -or $reply.status -in @('refused', 'error', 'failed') -or $reply.refusal -or $reply.error) { return $true }",
     "  if ($reply.effect -eq 'refused') { return $true }",
     "  if ($reply.code -is [string] -and $reply.code -cmatch '^[a-z]+(_[a-z]+)+$' -and ($reply.PSObject.Properties.Name -contains 'suggestion' -or $reply.code -cmatch '_(not_found|required|invalid|denied|failed|unavailable)$')) { return $true }",
-    "  if ($reply.escalation.reason -in @('delivery_failed', 'background_unavailable')) { return $true }",
+    "  if ($reply.escalation.reason -in @('delivery_failed', 'background_unavailable', 'foreground_unavailable', 'foreground_blocked') -or $reply.code -eq 'foreground_blocked') { return $true }",
     "  if ($reply.structuredContent -and (Test-FleetInputRefusal ($reply.structuredContent | ConvertTo-Json -Depth 100 -Compress))) { return $true }",
     "  foreach ($part in $reply.content) { if ($part.type -eq 'text' -and (Test-FleetInputRefusal $part.text)) { return $true } }",
     "  return $false",
     "}",
+    "function Test-FleetExecutionUnknown($body) {",
+    "  try { $reply = $body | ConvertFrom-Json -ErrorAction Stop } catch { return $false }",
+    "  if ($reply.execution_state -ceq 'unknown') { return $true }",
+    `  foreach ($part in @(${CU_REPLY_BRANCHES.map((field) => `$reply.${field}`).join(",")})) {`,
+    "    if ($part -is [pscustomobject] -and (Test-FleetExecutionUnknown ($part | ConvertTo-Json -Depth 100 -Compress))) { return $true }",
+    "  }",
+    "  foreach ($part in $reply.content) { if ($part.type -eq 'text' -and (Test-FleetExecutionUnknown $part.text)) { return $true } }",
+    "  return $false",
+    "}",
+    "function Test-FleetInputAcknowledged($body,$tool) {",
+    `  try { $reply = $body | ConvertFrom-Json -ErrorAction Stop } catch { return $body.Trim() -match '${CU_LEGACY_INPUT_ACK}' }`,
+    "  if ($reply.jsonrpc -eq '2.0') { if (-not $reply.result -or $reply.error) { return $false }; $reply = $reply.result }",
+    "  if ($null -ne $reply.structuredContent) { return Test-FleetInputAcknowledged ($reply.structuredContent | ConvertTo-Json -Depth 100 -Compress) $tool }",
+    "  if ($reply.status -in @('unknown','unconfirmed') -or $reply.effect -in @('unknown','unconfirmed')) { return $false }",
+    "  if ($reply.status -in @('ok','success','completed','succeeded','delivered') -or $reply.effect -in @('confirmed','unverifiable') -or ($reply.ok -is [bool] -and $reply.ok)) { return $true }",
+    "  if ($reply.verified -is [bool] -and -not $reply.verified) {",
+    "    if ($tool -in @('press_key','hotkey') -and $reply.delivery_mode -cin @('background','foreground')) { return $true }",
+    "    if ($tool -ceq 'scroll' -and $reply.path -ceq 'key_events') { return $true }",
+    "  }",
+    "  foreach ($part in $reply.content) { if ($part.type -eq 'text' -and (Test-FleetInputAcknowledged $part.text $tool)) { return $true } }",
+    "  return $false",
+    "}",
   ].join("\n");
   const parser = [
-    "import json, re, sys",
-    "def refused(body):",
+    "import json, re, subprocess, sys, time",
+    "def text_parts(value):",
+    "    parts = value.get('content')",
+    "    return parts if isinstance(parts, list) else ()",
+    "def execution_unknown(body):",
     "    try: value = json.loads(body)",
     "    except (ValueError, TypeError): return False",
+    "    if not isinstance(value, dict): return False",
+    "    if value.get('execution_state') == 'unknown': return True",
+    `    if any(execution_unknown(json.dumps(value[key])) for key in ${JSON.stringify(CU_REPLY_BRANCHES)} if isinstance(value.get(key), dict)): return True`,
+    "    return any(isinstance(part, dict) and part.get('type') == 'text' and execution_unknown(part.get('text')) for part in text_parts(value))",
+    "def refused(body):",
+    "    try: value = json.loads(body)",
+    `    except (ValueError, TypeError): return bool(isinstance(body, str) and re.match(r'${CU_FOREGROUND_REFUSAL}', body.lstrip(), re.I))`,
     "    if not isinstance(value, dict): return False",
     "    if value.get('isError') is True or value.get('status') in ('refused', 'error', 'failed') or value.get('refusal') or value.get('error'): return True",
     "    if value.get('effect') == 'refused': return True",
     "    code = value.get('code')",
     "    if isinstance(code, str) and re.fullmatch('[a-z]+(_[a-z]+)+', code) and ('suggestion' in value or re.search('_(not_found|required|invalid|denied|failed|unavailable)$', code)): return True",
     "    escalation = value.get('escalation')",
-    "    if isinstance(escalation, dict) and escalation.get('reason') in ('delivery_failed', 'background_unavailable'): return True",
+    "    if code == 'foreground_blocked' or (isinstance(escalation, dict) and escalation.get('reason') in ('delivery_failed', 'background_unavailable', 'foreground_unavailable', 'foreground_blocked')): return True",
     "    if refused(json.dumps(value.get('structuredContent'))): return True",
-    "    return any(isinstance(part, dict) and part.get('type') == 'text' and refused(part.get('text')) for part in (value.get('content') or []))",
-    "with open(sys.argv[1]) as source: sys.exit(1 if refused(source.read()) else 0)",
+    "    return any(isinstance(part, dict) and part.get('type') == 'text' and refused(part.get('text')) for part in text_parts(value))",
+    "def acknowledged(body):",
+    "    try: value = json.loads(body)",
+    `    except (ValueError, TypeError): return isinstance(body, str) and bool(re.match(r'${CU_LEGACY_INPUT_ACK}', body.strip()))`,
+    "    if not isinstance(value, dict): return False",
+    "    if value.get('jsonrpc') == '2.0':",
+    "        if 'error' in value or not isinstance(value.get('result'), dict): return False",
+    "        value = value['result']",
+    "    if value.get('structuredContent') is not None: return acknowledged(json.dumps(value['structuredContent']))",
+    "    if value.get('status') in ('unknown', 'unconfirmed') or value.get('effect') in ('unknown', 'unconfirmed'): return False",
+    "    if value.get('status') in ('ok', 'success', 'completed', 'succeeded', 'delivered') or value.get('effect') in ('confirmed', 'unverifiable') or value.get('ok') is True: return True",
+    "    if value.get('verified') is False:",
+    "        if tool in ('press_key','hotkey') and value.get('delivery_mode') in ('background','foreground'): return True",
+    "        if tool == 'scroll' and value.get('path') == 'key_events': return True",
+    "    return any(isinstance(part, dict) and part.get('type') == 'text' and acknowledged(part.get('text')) for part in text_parts(value))",
+    "deadline, driver, tool = sys.argv[1:]",
+    "payload = sys.stdin.buffer.read()",
+    "left = float(deadline) - time.monotonic()",
+    "if left <= 0: print('desktop request deadline elapsed before this call; it was not sent'); sys.exit(123)",
+    "try:",
+    "    call = subprocess.run([driver, tool], input=payload, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=left)",
+    "except subprocess.TimeoutExpired as error:",
+    "    sys.stdout.buffer.write(error.output or b''); sys.exit(124)",
+    "sys.stdout.buffer.write(call.stdout)",
+    "if time.monotonic() >= float(deadline): sys.exit(124)",
+    "body = call.stdout.decode('utf-8', errors='replace')",
+    "if tool != 'verify_state' and execution_unknown(body): sys.exit(125)",
+    "if call.returncode: sys.exit(call.returncode if call.returncode > 0 else 124)",
+    "if refused(body): sys.exit(1)",
+    "if tool == 'verify_state':",
+    "    try: value = json.loads(body)",
+    "    except (ValueError, TypeError): sys.exit(1)",
+    "    sys.exit(0 if isinstance(value, dict) and value.get('status') == 'satisfied' else 1)",
+    "sys.exit(0 if acknowledged(body) else 125)",
   ].join("\n");
   return [
     "command -v python3 >/dev/null 2>&1 || { echo 'batch input not started: python3 is required to inspect driver refusals' >&2; exit 1; }",
-    `_fleet_check_reply() { python3 -c ${shellQuote(parser, os)} "$1"; }`,
+    `_fleet_batch_call() { python3 -c ${shellQuote(parser, os)} "$_fleet_dispatch_until" "$fcd" "$1"; }`,
+    `_fleet_batch_pause() { python3 -c 'import sys,time; time.sleep(min(float(sys.argv[2]), max(0, float(sys.argv[1])-time.monotonic())))' "$_fleet_dispatch_until" "$1"; }`,
   ].join("\n");
 }
 
-/** Execute an ordered input sequence on one resolved window, then observe it.
- *  Every coordinate is checked before any input. No intermediate capture can
- *  reset the driver's per-PID scale. A driver failure stops the sequence; lost
- *  confirmation is reported without retrying any potentially delivered input. */
+/** Execute a sequence against one exact window and stop on a refusal or on
+ *  the first postcondition the driver cannot prove. A lost receipt is not a
+ *  reason to replay potentially delivered input. */
 export async function cuBatch(
   cfg: FleetConfig, sel: string, query: string, actions: CuBatchAction[],
   opts: Omit<CuInputOptions, "point"> = {},
@@ -4859,34 +5572,64 @@ export async function cuBatch(
 ): Promise<CuBatchResult> {
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > 100)
     throw new Error("batch requires 1 to 100 actions");
-  if (opts.settleMs !== undefined && (!Number.isInteger(opts.settleMs) || opts.settleMs < 0 || opts.settleMs > 10000))
-    throw new Error("settleMs must be an integer from 0 to 10000");
+  cuSettleMs(opts);
+  const deadline = cuRequestDeadline(100_000);
+  const bounded = { ...deps, deadline, exec: cuExecWithin(deadline, deps.exec) };
+  const host = resolveHosts(cfg, sel)[0]!;
+  assertFeature([host], "cu", cfg);
+  const win = host.os === "windows";
+  let observes = false;
   let totalDelay = 0;
   for (const [index, step] of actions.entries()) {
     if (!step || typeof step !== "object" || Array.isArray(step)) throw new Error(`action ${index}: expected an object`);
+    if (step.tool === "verify_state") {
+      if (Object.keys(step).some((key) => key !== "tool" && key !== "args") || !step.args
+        || Object.keys(step.args).some((key) => !["expect", "timeout_ms", "stable_samples"].includes(key)))
+        throw new Error(`action ${index}: verify_state takes only expect, timeout_ms, and stable_samples`);
+      const timeout = step.args.timeout_ms === undefined ? 0 : step.args.timeout_ms;
+      validateCuVerify(step.args.expect, timeout, step.args.stable_samples);
+      totalDelay += timeout;
+      observes = true;
+      continue;
+    }
     for (const key of Object.keys(step))
-      if (!["tool", "args", "space", "delayMs"].includes(key)) throw new Error(`action ${index}: unknown field ${key}`);
+      if (!["tool", "args", "space", "delayMs", "element"].includes(key)) throw new Error(`action ${index}: unknown field ${key}`);
     if (!(CU_BATCH_TOOLS as readonly string[]).includes(step.tool))
-      throw new Error(`action ${index}: batch supports ${CU_BATCH_TOOLS.join(", ")}; use raw cu for other tools`);
+      throw new Error(`action ${index}: batch supports ${CU_BATCH_TOOLS.join(", ")} and verify_state; use raw cu for other tools`);
+    if (step.element !== undefined) {
+      if (!win) throw new Error(`action ${index}: named batch input currently requires Windows`);
+      const loc = step.element;
+      if (!loc || typeof loc !== "object" || Object.keys(loc).some((key) => !["label", "role", "nth"].includes(key))
+        || (loc.label !== undefined && typeof loc.label !== "string") || (loc.role !== undefined && typeof loc.role !== "string"))
+        throw new Error(`action ${index}: element takes only label, role, and nth`);
+      validateNamedElement(loc);
+      observes = true;
+    }
     if (step.space !== undefined && step.space !== "window" && step.space !== "screen")
       throw new Error(`action ${index}: space must be window or screen`);
     const delay = step.delayMs === undefined ? 0 : step.delayMs;
     if (!Number.isInteger(delay) || delay < 0 || delay > 10000) throw new Error(`action ${index}: delayMs must be an integer from 0 to 10000`);
     totalDelay += delay;
   }
-  if (totalDelay > 60000) throw new Error("batch delays must total at most 60000 ms");
+  if (totalDelay > 60000) throw new Error("batch delays and verify_state timeouts must total at most 60000 ms");
   if (new TextEncoder().encode(JSON.stringify(actions)).length > 256 * 1024)
     throw new Error("batch input exceeds 256 KiB");
-  const host = resolveHosts(cfg, sel)[0]!;
-  assertFeature([host], "cu", cfg);
-  const { target } = await cuResolveTarget(cfg, sel, query, { snapshot: deps.snapshot, exec: deps.exec });
+  const { target, snapshot } = await cuResolveTarget(cfg, sel, query, bounded);
+  cuSetHostCutoff(deadline, snapshot.clock);
   const prepared = actions.map((step, index) => {
+    if (step.tool === "verify_state") return { ...step.args, include_screenshot: false,
+      timeout_ms: step.args.timeout_ms ?? 0, stable_samples: step.args.stable_samples ?? 1,
+      pid: target.pid, window_id: target.window.window_id };
     try {
       const args = cuInputPayload(target, step.args === undefined ? {} : step.args, { ...opts, space: step.space ?? opts.space });
+      if (win && ["element_index", "element_token", "snapshot_id"].some((key) => Object.hasOwn(args, key)))
+        throw new Error("Windows batches cannot use saved element handles; pass an element with label or role");
+      if (observes && ["x", "y", "from_x", "from_y", "to_x", "to_y", "capture_id"].some((key) => Object.hasOwn(args, key)))
+        throw new Error("batch observations can invalidate pixel coordinates; use named or keyboard input, or split the batch");
       if (step.tool === "drag" && ["from_x", "from_y", "to_x", "to_y"].some((key) => typeof args[key] !== "number"))
         throw new Error("drag requires from_x, from_y, to_x, and to_y");
       if (["click", "right_click", "double_click"].includes(step.tool)
-        && args.element_index === undefined && args.element_token === undefined && args.x === undefined)
+        && !step.element && args.element_index === undefined && args.element_token === undefined && args.x === undefined)
         throw new Error("click requires x/y or an accessibility element handle");
       if (step.tool === "type_text" && typeof args.text !== "string") throw new Error("type_text requires text");
       if (step.tool === "press_key" && (typeof args.key !== "string" || !args.key)) throw new Error("press_key requires key");
@@ -4897,41 +5640,42 @@ export async function cuBatch(
       return args;
     } catch (error) { throw new Error(`action ${index}: ${error instanceof Error ? error.message : String(error)}`); }
   });
-  const { invoke } = cuaBin(host.os);
-  const win = host.os === "windows";
   const marker = `__FLEET_STEP_${crypto.randomUUID().replaceAll("-", "")}__`;
   const statements = actions.flatMap((step, index) => {
     const json = JSON.stringify(prepared[index]);
-    const invocation = win ? cuWinCall(step.tool, json) : cuInvocation([step.tool, json], host.os, invoke);
+    const invocation = win
+      ? (step.element ? cuWinNamedCall(step.tool, prepared[index]!, step.element, false) : cuWinCall(step.tool, json))
+      : `printf '%s' ${shellQuote(json, host.os)} | _fleet_batch_call '${step.tool}'`;
     const delay = step.delayMs ?? 0;
     return win ? [
       `Write-Output '${marker}${index}|start'`,
       `$global:LASTEXITCODE = 0`,
+      `$batchOutput = $null`,
       `${invocation} 2>&1 | Tee-Object -Variable batchOutput`,
       `$batchSucceeded = $?; $batchCode = $LASTEXITCODE`,
       `if ($null -eq $batchCode) { $batchCode = 0 }; if (-not $batchSucceeded -and $batchCode -eq 0) { $batchCode = 1 }`,
+      ...(step.tool !== "verify_state" ? [`if (Test-FleetExecutionUnknown ($batchOutput -join "\n")) { $batchCode = 125 }`] : []),
       `if ($batchCode -eq 0 -and (Test-FleetInputRefusal ($batchOutput -join "\n"))) { $batchCode = 1 }`,
+      ...(step.tool === "verify_state" ? [`if ($batchCode -eq 0 -and -not (Test-FleetSatisfied ($batchOutput -join "\n"))) { $batchCode = 1 }`] : []),
+      ...(step.tool !== "verify_state" ? [`if ($batchCode -eq 0 -and -not (Test-FleetInputAcknowledged ($batchOutput -join "\n") '${step.tool}')) { $batchCode = 125 }`] : []),
       `Write-Output ("\n${marker}${index}|exit|" + $batchCode)`,
       `if ($batchCode -ne 0) { $global:LASTEXITCODE = $batchCode; return }`,
-      ...(delay ? [`Start-Sleep -Milliseconds ${delay}`] : []),
+      ...(delay ? [`Start-Sleep -Milliseconds ([Math]::Min(${delay}, [Math]::Max(0, $script:fcuDeadline - $script:fcuReserve - $script:fcuClock.ElapsedMilliseconds)))`] : []),
     ] : [
       `printf '%s\\n' '${marker}${index}|start'`,
-      `batch_reply=$(mktemp) || return 1`,
-      `trap 'rm -f "$batch_reply"' EXIT`,
-      `{ ${invocation}; } 2>&1 | tee "$batch_reply"`,
-      'batch_code=${PIPESTATUS[0]}',
-      `if [ "$batch_code" -eq 0 ]; then _fleet_check_reply "$batch_reply"; batch_code=$?; fi`,
-      `rm -f "$batch_reply"; trap - EXIT`,
+      invocation,
+      'batch_code=$?',
       `printf '\\n%s%s\\n' '${marker}${index}|exit|' "$batch_code"`,
       `[ "$batch_code" -eq 0 ] || return "$batch_code"`,
-      ...(delay ? [`sleep ${(delay / 1000).toFixed(3)}`] : []),
+      ...(delay ? [`_fleet_batch_pause ${(delay / 1000).toFixed(3)}`] : []),
     ];
   });
   const input = win
-    ? { prelude: [cuBatchReplyCheck(host.os), "function Invoke-FleetInputBatch {", ...statements, "$global:LASTEXITCODE = 0", "}"].join("\n"), invoke: "Invoke-FleetInputBatch" }
+    ? { prelude: [cuBatchReplyCheck(host.os), ...(actions.some((step) => step.element) ? [CU_WIN_ELEMENT] : []),
+      "function Invoke-FleetInputBatch {", ...statements, "$global:LASTEXITCODE = 0", "}"].join("\n"), invoke: "Invoke-FleetInputBatch" }
     : { prelude: [cuBatchReplyCheck(host.os), "_fleet_input_batch() {", ...statements, "return 0", "}"].join("\n"), invoke: "_fleet_input_batch" };
   let observed: CuActResult;
-  try { observed = await cuActOnTarget(host, target, "batch", {}, opts, deps, input); }
+  try { observed = await cuActOnTarget(host, target, "batch", {}, opts, bounded, input); }
   catch (error) {
     observed = { host: host.name, target, effect: "indeterminate", hashes: [], payload: {}, driverOutput: "",
       result: { host: host.name, ok: false, code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) } };
@@ -4940,7 +5684,7 @@ export async function cuBatch(
     index, tool: step.tool, payload: prepared[index]!, status: "unconfirmed", code: null, driverOutput: "",
   }));
   let current: CuBatchStep | undefined;
-  let stopped = /could not capture target before input|batch input not started:/.test(observed.result.stderr);
+  let stoppedAt = /could not capture target before input|batch input not started:|deadline .*no input sent/.test(observed.result.stderr) ? -1 : undefined;
   for (const line of observed.driverOutput.split("\n")) {
     const trimmed = line.trim();
     if (trimmed.startsWith(marker)) {
@@ -4950,17 +5694,22 @@ export async function cuBatch(
       if (event === "start") current = step;
       if (event === "exit" && /^-?\d+$/.test(code ?? "")) {
         step.code = Number(code);
-        step.status = step.code === 0 ? "completed" : "failed";
-        if (step.code !== 0) stopped = true;
+        const receipt = step.tool === "verify_state" ? undefined : cuInputReceipt(step.driverOutput);
+        if (step.code === 123) step.status = "not_run";
+        else if (step.code === 124 || step.code === 125 || receipt?.kind === "unconfirmed") step.status = "unconfirmed";
+        else if (step.code !== 0 || receipt?.kind === "refused") step.status = "failed";
+        else step.status = step.tool === "verify_state" ? "verified" : "completed";
+        if (step.status === "failed" && receipt?.kind === "refused") step.refusal = receipt.reason;
+        if (step.status !== "verified" && step.status !== "completed") stoppedAt = step.index;
         current = undefined;
       }
     } else if (current) current.driverOutput += line + "\n";
   }
   for (const step of steps) {
     step.driverOutput = cuReplyText(step.driverOutput.trim()).trim();
-    if (stopped && step.status === "unconfirmed" && step !== current) step.status = "not_run";
+    if (stoppedAt !== undefined && step.index > stoppedAt && step.status === "unconfirmed") step.status = "not_run";
   }
-  const confirmed = steps.every((step) => step.status === "completed");
+  const confirmed = steps.every((step) => step.status === "completed" || step.status === "verified");
   const result = { ...observed.result, stdout: steps.map((step) => `${step.index}: ${step.tool} ${step.status}`).join("\n"), ok: observed.result.ok && confirmed,
     code: observed.result.code || (confirmed ? 0 : 1) };
   if (steps.some((step) => step.status === "unconfirmed"))
@@ -4972,31 +5721,34 @@ export async function cuBatch(
 async function cuActOnTarget(
   host: Host, target: CuTarget, tool: string, full: Record<string, unknown>,
   opts: CuInputOptions,
-  deps: { exec?: typeof exec; deliver?: typeof deliverImage },
+  deps: { exec?: typeof exec; deliver?: typeof deliverImage; deadline: CuRequestDeadline },
   input?: { prelude: string; invoke: string; single?: boolean },
 ): Promise<CuActResult> {
   const run = deps.exec ?? exec;
   const { prelude, invoke } = cuaBin(host.os);
   const win = host.os === "windows";
-  const settle = Math.max(0, Math.round(opts.settleMs ?? 400));
-  if (!Number.isFinite(settle)) throw new Error("settleMs must be finite");
+  const settle = cuSettleMs(opts);
   const actJson = JSON.stringify(full);
   const action = input?.invoke ?? (win ? cuWinCall(tool, actJson) : cuInvocation([tool, actJson], host.os, invoke));
   const sleep = win ? `Start-Sleep -Milliseconds ${settle}` : `sleep ${(settle / 1000).toFixed(3)}`;
   const hashOf = (tag: string) => cuHashBlock(host.os, invoke, target.pid, target.window.window_id, tag);
+  const requestBudget = Math.floor(deps.deadline.end - performance.now()) - 1000;
+  if (requestBudget <= settle * 2) throw new Error("desktop deadline cannot fit both settle delays; no input sent");
   const wantImage = Boolean(opts.imageOut);
 
   const script = win ? [
     `$ErrorActionPreference='Continue'`,
     prelude,
-    cuWinSession(),
+    cuWinSession(requestBudget, deps.deadline.hostExpiresAt),
     ...(input ? [input.prelude] : []),
     hashOf("A"),
-    `if (-not $hA) { Write-Error 'could not capture target before input'; exit 1 }`,
+    `if (-not $hA) { Stop-FleetCua; Remove-Item -LiteralPath $outA -Force -EA SilentlyContinue; Write-Error 'could not capture target before input; no input sent'; exit 1 }`,
     `Write-Output '${CAP_SENTINEL}act|'`,
     `$global:LASTEXITCODE = 0`,
+    `$script:fcuReserve = ${settle * 2}`,
     `${action} 2>&1`,
     `$actSucceeded = $?; $actCode = $LASTEXITCODE`,
+    `$script:fcuReserve = 0`,
     `if ($null -eq $actCode) { $actCode = 0 }; if (-not $actSucceeded -and $actCode -eq 0) { $actCode = 1 }`,
     `Write-Output '${END_SENTINEL}'`,
     sleep,
@@ -5018,8 +5770,15 @@ async function cuActOnTarget(
     `_fleet_hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" 2>/dev/null | cut -d' ' -f1; else shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; fi; }`,
     prelude,
     ...(input ? [input.prelude] : []),
+    ...(tool === "batch" || input ? [
+      `_fleet_dispatch_until=$(python3 -c 'import sys,time; budget=int(sys.argv[1]); cutoff=int(sys.argv[2]); print(time.monotonic()+min(budget, cutoff-time.time_ns()//1000000)/1000 if cutoff else time.monotonic()+budget/1000)' ${requestBudget - settle * 2} ${deps.deadline.hostExpiresAt === undefined ? 0 : deps.deadline.hostExpiresAt - settle * 2}) || exit 1`,
+    ] : []),
+    ...(tool !== "batch" && !input ? [`SECONDS=0`] : []),
     hashOf("A"),
     `[ -n "$hA" ] || { echo 'could not capture target before input' >&2; exit 1; }`,
+    ...(tool !== "batch" && !input ? [
+      `[ "$SECONDS" -lt ${Math.floor((requestBudget - settle * 2) / 1000)} ]${deps.deadline.hostExpiresAt === undefined ? "" : ` && [ "$(date +%s)" -lt ${Math.floor((deps.deadline.hostExpiresAt - settle * 2) / 1000)} ]`} || { rm -f "$outA"; echo 'desktop deadline cannot fit both settle delays; no input sent' >&2; exit 123; }`,
+    ] : []),
     `echo '${CAP_SENTINEL}act|'`,
     `${action} 2>&1`,
     `act_code=$?`,
@@ -5049,7 +5808,14 @@ async function cuActOnTarget(
   // The action's own reply is framed by the same sentinels as a capture block,
   // with an empty path where a capture would name its PNG.
   const blocks = parseCaptureBlocks(raw.stdout);
-  const body = (blocks.find((b) => !b.remotePath) ?? blocks[0])?.body.trim() ?? "";
+  let body = (blocks.find((b) => !b.remotePath) ?? blocks[0])?.body.trim() ?? "";
+  let element: CuElement | undefined;
+  if (input?.single && body.startsWith(CU_ELEMENT_MARKER)) {
+    const newline = body.indexOf("\n");
+    const selected = body.slice(CU_ELEMENT_MARKER.length, newline < 0 ? body.length : newline);
+    element = parseCuElements(`{"elements":[${selected}]}`, target).elements[0];
+    body = newline < 0 ? "" : body.slice(newline + 1).trim();
+  }
   // A batch frames each step's reply itself and unwraps them per step.
   const driverOutput = input && !input.single ? body : cuReplyText(body).trim();
 
@@ -5071,16 +5837,18 @@ async function cuActOnTarget(
   // An exit code of 0 is not delivery: the driver reports a background input
   // the app dropped as `escalation: delivery_failed` in an otherwise normal
   // reply. Batch already stops on that; a single action fails on it too.
-  const refusal = input && !input.single ? undefined : cuReplyRefusal(driverOutput);
-  const base: CuActResult = {
+  const single = !input || input.single;
+  const lostTransport = !raw.ok && (raw.timedOut || raw.code === 255) && blocks.some((block) => !block.remotePath);
+  const receipt = lostTransport || (single && raw.code === 125)
+    ? { kind: "unconfirmed" as const, reason: CU_INSPECT_BEFORE_INPUT }
+    : single ? cuInputReceipt(body) : undefined;
+  const base = cuApplyInputReceipt({
     host: host.name, target, effect, reason, driverOutput,
-    ...(refusal ? { refusal } : {}),
+    ...(element ? { element } : {}),
     hashes: [hA, hB, hC].filter(Boolean),
-    payload: full,
-    result: refusal && raw.ok
-      ? { ...raw, stdout: driverOutput, ok: false, code: 1, stderr: [raw.stderr, refusal].filter(Boolean).join("\n") }
-      : { ...raw, stdout: driverOutput },
-  };
+    payload: element ? { ...full, element_token: element.token } : full,
+    result: { ...raw, stdout: driverOutput },
+  }, receipt);
 
   if (!opts.imageOut) return base;
   const bytes = images.get("after");
@@ -5471,13 +6239,56 @@ export function cuPickElement(elements: CuElement[], loc: CuElementLocator): CuE
     + pool.slice(0, 12).map(describe).join("\n  "));
 }
 
+const CU_INSPECT_BEFORE_INPUT = "input outcome unconfirmed; inspect the window before issuing more input";
+type CuInputReceipt = { kind: "unconfirmed" | "refused"; reason: string };
+
+/** Classify the wire receipt before unwrapping it for display. The batch
+ *  runners enforce the same structured branches before sending a later step. */
+function cuInputReceipt(wire: string): CuInputReceipt | undefined {
+  let parsed: unknown;
+  try { parsed = extractJson(wire); } catch { /* legacy plaintext */ }
+  if (cuExecutionUnknown(parsed) || (parsed === undefined && wire.includes("its outcome is unknown")))
+    return { kind: "unconfirmed", reason: CU_INSPECT_BEFORE_INPUT };
+  const refusal = cuReplyRefusal(wire);
+  return refusal ? { kind: "refused", reason: refusal } : undefined;
+}
+
+function cuApplyInputReceipt(action: CuActResult, receipt?: CuInputReceipt): CuActResult {
+  if (!receipt) return action;
+  const { result } = action;
+  if (receipt.kind === "unconfirmed") return { ...action, effect: "indeterminate", unconfirmed: true, reason: receipt.reason,
+    result: { ...result, ok: false, code: result.code || 125, stderr: [result.stderr, receipt.reason].filter(Boolean).join("\n") } };
+  return { ...action, refusal: receipt.reason,
+    result: result.ok ? { ...result, ok: false, code: 1, stderr: [result.stderr, receipt.reason].filter(Boolean).join("\n") } : result };
+}
+
+const CU_FOREGROUND_REFUSAL = String.raw`^(?:error:\s*)?foreground_(?:unavailable|blocked)\b`;
+const CU_FOREGROUND_REFUSAL_RE = new RegExp(CU_FOREGROUND_REFUSAL, "i");
+const FOREGROUND_NEXT = "bring the exact target HWND to the foreground and inspect it before reissuing input";
+
 /** A driver reply that says the input was refused or never delivered, even
  *  though the process exited 0 — `escalation.reason: delivery_failed` is how a
  *  background key press that the app ignored reports itself. */
 export function cuReplyRefusal(text: string): string | undefined {
-  let reply: any;
-  try { reply = extractJson(text); } catch { return undefined; }
+  let reply;
+  try { reply = extractJson(text); } catch {
+    return CU_FOREGROUND_REFUSAL_RE.test(text.trimStart()) ? `foreground_blocked: ${text.trim()} — ${FOREGROUND_NEXT}` : undefined;
+  }
   if (!reply || typeof reply !== "object" || Array.isArray(reply)) return undefined;
+  if (reply.jsonrpc === "2.0") {
+    const output = cuReplyText(JSON.stringify(reply));
+    const details = cuReplyRefusal(output);
+    if (details) return details;
+    if (reply.error || reply.result?.isError === true) return `the driver returned an error${output ? `: ${output}` : ""}`;
+    return undefined;
+  }
+  const reason = reply.escalation?.reason;
+  const code = reply.refusal?.code ?? reply.code ?? reason;
+  if (code === "foreground_unavailable" || code === "foreground_blocked") {
+    const context = typeof reply.refusal?.message === "string" ? reply.refusal.message
+      : typeof reply.message === "string" ? reply.message : code;
+    return `foreground_blocked: ${context} — ${FOREGROUND_NEXT}`;
+  }
   if (reply.isError === true) return "the driver returned an error";
   if (reply.refusal) {
     const r = reply.refusal;
@@ -5488,9 +6299,8 @@ export function cuReplyRefusal(text: string): string | undefined {
   if (["refused", "error", "failed"].includes(reply.status)) return `the driver reported status ${reply.status}`;
   // A capture-bound click the driver would not admit: stale, reused, moved.
   if (reply.effect === "refused") return `the driver refused the input${typeof reply.code === "string" ? ` (${reply.code})` : ""}`;
-  const reason = reply.escalation?.reason;
   if (reason === "delivery_failed" || reason === "background_unavailable")
-    return `the driver could not deliver this input in the background (${reason}); retry with --foreground`;
+    return `the driver could not confirm background delivery (${reason}); inspect the target before sending more input, and use --foreground only if authorized`;
   // Lookup failures come back as a bare `{code, suggestion, …}` object.
   if (typeof reply.code === "string" && /^[a-z]+(_[a-z]+)+$/.test(reply.code)
       && (reply.suggestion !== undefined || /_(not_found|required|invalid|denied|failed|unavailable)$/.test(reply.code)))
@@ -5506,6 +6316,15 @@ export interface CuVerifyResult extends CuResult {
   elapsedMs?: number;
 }
 
+function validateCuVerify(expect: unknown[], timeoutMs?: number, stableSamples?: number): void {
+  if (!Array.isArray(expect) || expect.length < 1 || expect.length > 8)
+    throw new Error("verify takes 1 to 8 predicates");
+  if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 10000))
+    throw new Error("timeout must be an integer from 0 to 10000 ms");
+  if (stableSamples !== undefined && (!Number.isInteger(stableSamples) || stableSamples < 1 || stableSamples > 5))
+    throw new Error("stable samples must be an integer from 1 to 5");
+}
+
 /** Check a window's state with `verify_state` — deterministic predicates over
  *  its accessibility tree and bounds, with no screenshot to interpret. Only
  *  `satisfied` is success; `unknown` never implies it. */
@@ -5514,12 +6333,7 @@ export async function cuVerify(
   opts: { timeoutMs?: number; stableSamples?: number } = {},
   deps: { run?: typeof cuRun; snapshot?: typeof cuSnapshot } = {},
 ): Promise<CuVerifyResult> {
-  if (!Array.isArray(expect) || expect.length < 1 || expect.length > 8)
-    throw new Error("verify takes 1 to 8 predicates");
-  if (opts.timeoutMs !== undefined && (!Number.isInteger(opts.timeoutMs) || opts.timeoutMs < 0 || opts.timeoutMs > 10000))
-    throw new Error("timeout must be an integer from 0 to 10000 ms");
-  if (opts.stableSamples !== undefined && (!Number.isInteger(opts.stableSamples) || opts.stableSamples < 1 || opts.stableSamples > 5))
-    throw new Error("stable samples must be an integer from 1 to 5");
+  validateCuVerify(expect, opts.timeoutMs, opts.stableSamples);
   const { target } = await cuResolveTarget(cfg, sel, query, { snapshot: deps.snapshot });
   const args: Record<string, unknown> = { pid: target.pid, window_id: target.window.window_id, expect };
   if (opts.timeoutMs !== undefined) args.timeout_ms = opts.timeoutMs;
@@ -5817,16 +6631,34 @@ export function parseDisk(host: Host, out: string): DiskRow[] {
   return [...groups.values()];
 }
 
-/** Every volume on every host the selector resolves to. Unreachable hosts are skipped
- *  rather than failing the batch — one dead box shouldn't hide the other seven. */
-export async function diskRows(cfg: FleetConfig, sel: string): Promise<DiskRow[]> {
-  const hosts = resolveHosts(cfg, sel);
-  const per = await Promise.all(hosts.map(async (h) => {
+const DISK_TIMEOUT_MS = 30_000;
+
+/** Every volume on every host the selector resolves to. A host that cannot be
+ *  reached, or that lists nothing, lands in `failed` with the reason rather than
+ *  failing the batch — one dead box shouldn't hide the other seven, and it
+ *  shouldn't vanish without a word either. */
+export async function diskRows(
+  cfg: FleetConfig, sel: string, deps: { exec?: typeof exec } = {},
+): Promise<{ rows: DiskRow[]; failed: { host: string; reason: string }[] }> {
+  const run = deps.exec ?? exec;
+  const per = await Promise.all(resolveHosts(cfg, sel).map(async (h) => {
     const { cmd, shell } = diskCmd(h);
-    const r = await exec(h, cmd, shell);
-    return r.ok ? parseDisk(h, r.stdout) : [];
+    // A disk read is seconds; cap it so one wedged host cannot hold `fleet disk all`.
+    // Any configured execTimeoutS (0 = no deadline included) still wins.
+    const opts = knob(h, "execTimeoutS").source === "built-in" ? { timeoutMs: DISK_TIMEOUT_MS } : {};
+    const r = await run(h, cmd, shell, opts);
+    if (!r.ok) {
+      const last = r.stderr.trim().split("\n").at(-1)?.trim();
+      const ssh = r.code === 255 ? classifySsh(r.stderr) : undefined;
+      const reason = ssh && !ssh.reason.includes("unrecognised") ? ssh.reason : last || `exit ${r.code}`;
+      return { rows: [], failed: { host: h.name, reason } };
+    }
+    const rows = parseDisk(h, r.stdout);
+    if (rows.length) return { rows };
+    return { rows, failed: { host: h.name,
+      reason: h.os === "windows" ? "Get-Volume listed no fixed lettered volumes" : "df listed no /dev/* filesystems" } };
   }));
-  return per.flat();
+  return { rows: per.flatMap((p) => p.rows), failed: per.flatMap((p) => p.failed ?? []) };
 }
 
 // ── du (largest children of one remote directory) ────────────────────────────

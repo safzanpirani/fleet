@@ -1,6 +1,7 @@
 import { test, expect, describe } from "bun:test";
-import { diskCmd, parseDisk } from "../src/core.ts";
-import type { Host } from "../src/config.ts";
+import { diskCmd, diskRows, parseDisk } from "../src/core.ts";
+import type { FleetConfig, Host } from "../src/config.ts";
+import type { ExecResult } from "../src/ssh.ts";
 
 const win: Host = { name: "main", ssh: "main", os: "windows" };
 const lin: Host = { name: "vps", ssh: "vps", os: "linux" };
@@ -128,5 +129,31 @@ describe("parseDisk — unix", () => {
 
   test("blank output yields no rows", () => {
     expect(parseDisk(lin, "")).toEqual([]);
+  });
+});
+
+describe("diskRows", () => {
+  const cfg = { hosts: { main: win, vps: lin, mac } } as unknown as FleetConfig; // fixture: only hosts are read
+  const fake = (by: Record<string, Partial<ExecResult>>) => async (h: Host): Promise<ExecResult> =>
+    ({ host: h.name, ok: true, code: 0, stdout: "", stderr: "", ...by[h.name] });
+
+  test("an unreachable or empty host is named with its reason; the rest still report", async () => {
+    const exec = fake({
+      main: { ok: false, code: 255, stderr: "ssh: connect to host 100.64.0.9 port 22: Operation timed out\n" },
+      vps: { stdout: "/dev/vda1 34320764 20971520 13349244 61% /\n" },
+      mac: { stdout: "" },
+    });
+    const { rows, failed } = await diskRows(cfg, "all", { exec });
+    expect(rows.map((r) => `${r.host}:${r.mount}`)).toEqual(["vps:/"]);
+    expect(failed).toEqual([
+      { host: "main", reason: "no route to host (timeout)" },
+      { host: "mac", reason: "df listed no /dev/* filesystems" },
+    ]);
+  });
+
+  test("a non-ssh failure keeps the host's own last error line", async () => {
+    const exec = fake({ vps: { ok: false, code: 1, stderr: "df: cannot read table of mounted file systems\n" } });
+    const { failed } = await diskRows(cfg, "vps", { exec });
+    expect(failed).toEqual([{ host: "vps", reason: "df: cannot read table of mounted file systems" }]);
   });
 });

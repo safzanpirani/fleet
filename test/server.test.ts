@@ -18,17 +18,22 @@ const cfg: FleetConfig = {
 };
 
 const READ_TOOLS = [
+  "fleet_disk",
   "fleet_job_log",
   "fleet_jobs",
   "fleet_logs",
   "fleet_ls",
+  "fleet_ports",
   "fleet_ps",
+  "fleet_read",
   "fleet_status",
 ].sort();
 
 const MUTATING_TOOLS = [
+  "fleet_edit",
   "fleet_exec",
   "fleet_screenshot",
+  "fleet_write",
 ].sort();
 
 async function withClient<T>(

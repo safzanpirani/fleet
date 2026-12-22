@@ -31,6 +31,7 @@ import { fleetStateDir } from "./perms.ts";
 import { REMOTE_CLIENT_JS } from "./remote-client.gen.ts";
 import { exec, freshConnOpts, psEsc, psHiddenLaunch, resolveWinBin, sshEnv, stripClixml, type Shell } from "./ssh.ts";
 import { webcamPowerShellSubmission, WINDOWS_SSHD_WATCH } from "./webcam.ts";
+import { fleetReinvocation } from "./proxy.ts";
 
 export type RemoteKind = "tightvnc" | "x11vnc" | "wayvnc" | "screensharing";
 
@@ -102,6 +103,26 @@ export function remotePassword(): string {
 const WINDOWS_TIGHTVNC = `
 $fleetSvc='tvnserver'
 $fleetKey='HKLM:\\SOFTWARE\\TightVNC\\Server'
+# All logins and SSH aliases share this one Windows service and registry key.
+function Enter-FleetVncLock([int]$waitMs=0) {
+  $lock=[Threading.Mutex]::new($false,'Global\\Fleet.Remote.TightVNC')
+  try {
+    try { $owned=$lock.WaitOne($waitMs) } catch [Threading.AbandonedMutexException] { $owned=$true }
+    if(-not $owned){ throw 'TightVNC is in use by another Fleet remote session or install; close that session or wait for the operation to finish' }
+    return $lock
+  } catch { $lock.Dispose(); throw }
+}
+function Get-FleetVncProblem {
+  $svc=Get-CimInstance -ClassName Win32_Service -Filter "Name='$fleetSvc'"
+  if(-not $svc){ return "TightVNC service '$fleetSvc' is missing" }
+  # PathName is the service command, not just the path; allow custom install directories.
+  if($svc.PathName -notmatch '^\\s*(?:"([^"]+)"|(.+?\\.exe)(?:\\s|$))'){
+    return "TightVNC service '$fleetSvc' has no server binary configured"
+  }
+  $image=if($Matches[1]){ $Matches[1] } else { $Matches[2] }
+  $binary=[Environment]::ExpandEnvironmentVariables($image)
+  if(-not (Test-Path -LiteralPath $binary -PathType Leaf)){ return "TightVNC server binary is missing: $binary" }
+}
 function Set-FleetVncConfig {
   if(-not (Test-Path $fleetKey)){ New-Item -Path $fleetKey -Force | Out-Null }
   # RemoveWallpaper 0: the person at the host keeps their wallpaper while a viewer is connected.
@@ -172,7 +193,7 @@ function Start-FleetMonitors {
 }
 function Read-FleetMonitors($m){
   if(-not $m){ return '' }
-  while(-not (Test-Path -LiteralPath $m.out) -and -not (Test-Path -LiteralPath "$($m.out).error")){
+  while(-not $fleetGone.IsSet -and -not (Test-Path -LiteralPath $m.out) -and -not (Test-Path -LiteralPath "$($m.out).error")){
     $age=((Get-Date) - $m.since).TotalSeconds
     if($age -gt 8){ break }
     # Ready (3) after the task had time to start: it ended without a layout.
@@ -182,6 +203,35 @@ function Read-FleetMonitors($m){
   if(Test-Path -LiteralPath $m.out){ try { return [IO.File]::ReadAllText($m.out).Trim() } catch {} }
   return ''
 }
+`;
+
+// Windows PowerShell's sshd wrapper may keep stdin open after disconnect. Hold
+// a handle to the login's sshd and also watch EOF. Run the watchdog off the
+// owner thread so a blocked SCM/COM call cannot hold the mutex indefinitely.
+const WINDOWS_VNC_WATCH = `
+${WINDOWS_SSHD_WATCH}
+if(-not $fleetSshd){ throw 'Could not arm the TightVNC disconnect watcher: this SSH login process was not found' }
+$fleetEof=$fleetControl.CopyToAsync([IO.Stream]::Null)
+$fleetArmed=[Threading.ManualResetEventSlim]::new()
+$fleetGone=[Threading.ManualResetEventSlim]::new()
+$fleetDone=[Threading.ManualResetEventSlim]::new()
+$fleetWatch=[PowerShell]::Create()
+$null=$fleetWatch.AddScript(@'
+param($sshd,$eof,$armed,$gone,$done)
+$ErrorActionPreference='Stop'
+try {
+  if($sshd.HasExited -or $eof.IsCompleted){ $gone.Set() }
+  $armed.Set()
+  while(-not $gone.IsSet -and -not $done.Wait(100)){
+    if($sshd.HasExited -or $eof.IsCompleted){ $gone.Set() }
+  }
+} catch { $gone.Set(); throw }
+finally {
+  # Give normal cleanup time to release the mutex. If stuck, exit this owner
+  # process so the kernel releases it and 'fleet remote stop' can recover.
+  if($gone.IsSet -and -not $done.Wait(4000)){ [Environment]::Exit(1) }
+}
+'@).AddArgument($fleetSshd).AddArgument($fleetEof).AddArgument($fleetArmed).AddArgument($fleetGone).AddArgument($fleetDone)
 `;
 
 /** The host-side program of one session. It prints `FLEET-REMOTE-READY <kind>`
@@ -196,34 +246,72 @@ export function remoteSessionScript(os: Host["os"], opts: { nonce: string; passw
       cmd: `$ErrorActionPreference='Stop'
 ${WINDOWS_TIGHTVNC}
 ${WINDOWS_MONITORS}
-if(-not (Get-Service $fleetSvc -ErrorAction SilentlyContinue)){ throw 'TightVNC is not installed on this host; ${psEsc(hint)}' }
-try { Stop-Service $fleetSvc -Force -ErrorAction SilentlyContinue } catch {}
-Set-FleetVncConfig
-Set-FleetVncPassword ([Text.Encoding]::ASCII.GetBytes('${psEsc(opts.password)}'))
+${WINDOWS_VNC_WATCH}
+$fleetLock=$null
+$fleetWatchJob=$null
+$fleetOwnVnc=$false
 $fleetMon=$null
 try {
+  $fleetWatchJob=$fleetWatch.BeginInvoke()
+  if(-not $fleetArmed.Wait(2000)){ throw 'Could not arm the TightVNC disconnect watcher' }
+  if($fleetGone.IsSet){ return }
+  $fleetLock=Enter-FleetVncLock
+  if($fleetGone.IsSet){ return }
+  $problem=Get-FleetVncProblem
+  if($problem){ throw ($problem + '; ${psEsc(hint)}') }
+  if((Get-Service $fleetSvc).Status -ne 'Stopped'){
+    throw 'TightVNC is already running outside this session; close its owner or run: fleet remote ${psEsc(opts.hostName)} stop'
+  }
+  if($fleetGone.IsSet){ return }
+  $fleetOwnVnc=$true
+  Set-FleetVncConfig
+  Set-FleetVncPassword ([Text.Encoding]::ASCII.GetBytes('${psEsc(opts.password)}'))
   Start-Service $fleetSvc
+  if($fleetGone.IsSet){ return }
   $fleetMon=Start-FleetMonitors
   $ready=$false
   $deadline=(Get-Date).AddSeconds(20)
-  while(-not $ready -and (Get-Date) -lt $deadline){
+  while(-not $fleetGone.IsSet -and -not $ready -and (Get-Date) -lt $deadline){
     $c=New-Object Net.Sockets.TcpClient
     try { $ready=$c.ConnectAsync('127.0.0.1',${REMOTE_WINDOWS_PORT}).Wait(300) -and $c.Connected } catch {} finally { $c.Dispose() }
     if(-not $ready){ Start-Sleep -Milliseconds 200 }
   }
+  if($fleetGone.IsSet){ return }
   if(-not $ready){ throw 'TightVNC did not start listening on 127.0.0.1:${REMOTE_WINDOWS_PORT}' }
   $fleetLayout=Read-FleetMonitors $fleetMon
   Remove-FleetMonitors $fleetMon; $fleetMon=$null
+  if($fleetGone.IsSet){ return }
   if($fleetLayout){ [Console]::Out.WriteLine('${MONITORS} ' + $fleetLayout) }
   [Console]::Out.WriteLine('${READY} tightvnc'); [Console]::Out.Flush()
-  # The session ends when stdin closes or when this login's sshd process exits.
-  $fleetEof=$fleetControl.CopyToAsync([IO.Stream]::Null)
-${WINDOWS_SSHD_WATCH}
-  while(-not $fleetEof.Wait(1000)){ if(Test-FleetSshdGone){ break } }
+  # SSH can stay up after VNC dies, even with no browser attached.
+  $fleetIp=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+  while(-not $fleetGone.Wait(1000)){
+    if((Get-Service $fleetSvc).Status -ne 'Running'){ throw 'TightVNC service stopped during the remote session' }
+    $listening=$false
+    foreach($endpoint in $fleetIp.GetActiveTcpListeners()){
+      if($endpoint.Port -eq ${REMOTE_WINDOWS_PORT} -and [Net.IPAddress]::IsLoopback($endpoint.Address)){ $listening=$true; break }
+    }
+    if(-not $listening){ throw 'TightVNC stopped listening on 127.0.0.1:${REMOTE_WINDOWS_PORT}' }
+  }
 } finally {
-  Remove-FleetMonitors $fleetMon
-  try { Stop-Service $fleetSvc -Force -ErrorAction SilentlyContinue } catch {}
-  Clear-FleetVncPassword
+  try {
+    Remove-FleetMonitors $fleetMon
+    if($fleetOwnVnc){
+      try { Stop-Service $fleetSvc -Force -ErrorAction SilentlyContinue } catch {}
+      Clear-FleetVncPassword
+    }
+  } finally {
+    if($fleetLock){ $fleetLock.ReleaseMutex(); $fleetLock.Dispose() }
+    $fleetDone.Set()
+    try {
+      if($fleetWatchJob){ $null=$fleetWatch.EndInvoke($fleetWatchJob) }
+    } catch {
+      if($fleetArmed.IsSet){ throw "TightVNC disconnect watcher failed: $($_.Exception.Message)" }
+    } finally {
+      $fleetWatch.Dispose(); $fleetSshd.Dispose()
+      $fleetArmed.Dispose(); $fleetGone.Dispose(); $fleetDone.Dispose()
+    }
+  }
 }`,
     };
   }
@@ -486,34 +574,84 @@ function sessionHost(cfg: FleetConfig, sel: string): Host {
   return host;
 }
 
+function remoteLocalSocket(nonce: string): string {
+  if (!/^[0-9a-f]{32}$/.test(nonce)) throw new Error("invalid remote session nonce");
+  return join(fleetStateDir("remote"), `${nonce.slice(0, 16)}.sock`);
+}
+
+/** The Windows SSH tunnel must die even if its controller is SIGKILLed.
+ *  stdin carries only the eight-byte VNC password, then acts as a lifeline. */
+export async function runRemoteWinTransport(cfg: FleetConfig, sel: string, nonce: string): Promise<number> {
+  const host = sessionHost(cfg, sel);
+  if (host.os !== "windows") throw new Error("the remote Windows transport requires a Windows host");
+  const socket = remoteLocalSocket(nonce);
+  const parent = process.ppid;
+  const input = Bun.stdin.stream().getReader();
+  try {
+    let password = "";
+    while (password.length < 8) {
+      const { done, value } = await input.read();
+      if (done) return 1;
+      password += new TextDecoder().decode(value);
+    }
+    const script = remoteSessionScript("windows", { nonce, password, hostName: host.name });
+    const lifeline = new AbortController();
+    const closed = input.read().catch(() => undefined).finally(() => { lifeline.abort(); });
+    const winBin = await resolveWinBin(host, 30_000, true, lifeline.signal);
+    if (lifeline.signal.aborted) return 1;
+    const { args, stdin } = webcamPowerShellSubmission(script.cmd);
+    const proc = Bun.spawn(remoteSshArgs(host, socket, remoteTarget("windows", nonce),
+      [winBin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args]),
+    { stdin: "pipe", stdout: "inherit", stderr: "inherit", env: sshEnv() });
+    const kill = () => { if (proc.exitCode === null) proc.kill("SIGKILL"); };
+    process.on("SIGTERM", kill);
+    process.on("SIGINT", kill);
+    let force: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // Subscribe before submitting any work, in case the controller dies
+      // while the bootstrap is still being written to SSH.
+      void closed.then(() => {
+        if (proc.exitCode !== null) return;
+        if (process.ppid !== parent) { kill(); return; }
+        try { proc.stdin.end(); } catch {}
+        force = setTimeout(kill, 4000); // Some Windows login shells never deliver EOF.
+      });
+      proc.stdin.write(stdin);
+      await proc.stdin.flush();
+      return await proc.exited;
+    } finally {
+      kill();
+      clearTimeout(force);
+      process.off("SIGTERM", kill);
+      process.off("SIGINT", kill);
+      try { rmSync(socket, { force: true }); } catch {}
+    }
+  } finally {
+    void input.cancel().catch(() => {});
+  }
+}
+
 /** Start a session: the host's VNC server, the ssh forward, the web server. */
 export async function startRemote(cfg: FleetConfig, sel: string, opts: RemoteWebOptions = {}): Promise<RemoteSession> {
   if (process.platform === "win32") throw new Error("fleet remote forwards to a unix socket; run it from a macOS or Linux machine");
   const host = sessionHost(cfg, sel);
   const nonce = randomBytes(16).toString("hex");
-  const password = host.os === "windows" ? remotePassword() : undefined;
-  const script = remoteSessionScript(host.os, { nonce, password, hostName: host.name });
-  const localSocket = join(fleetStateDir("remote"), `${nonce.slice(0, 16)}.sock`);
-  let remote: string[];
-  let stdin: Uint8Array;
-  if (host.os === "windows") {
-    const winBin = await resolveWinBin(host, 30000);
-    const sub = webcamPowerShellSubmission(script.cmd);
-    remote = [winBin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...sub.args];
-    stdin = sub.stdin;
-  } else {
-    remote = ["bash", "-ls"];
-    stdin = new TextEncoder().encode(script.cmd + "\n");
-  }
-  const proc = Bun.spawn(remoteSshArgs(host, localSocket, remoteTarget(host.os, nonce), remote),
-    { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: sshEnv() });
-  proc.stdin.write(stdin);
+  const windows = host.os === "windows";
+  const password = windows ? remotePassword() : undefined;
+  const localSocket = remoteLocalSocket(nonce);
+  const args = windows ? [...fleetReinvocation(), "__remote-win-transport", host.name, nonce]
+    : remoteSshArgs(host, localSocket, remoteTarget(host.os, nonce), ["bash", "-ls"]);
+  const body = password ?? remoteSessionScript(host.os, { nonce, hostName: host.name }).cmd + "\n";
+  const proc = Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: sshEnv() });
+  proc.stdin.write(body);
   proc.stdin.flush();
   let stderr = "";
   const errDone = (async () => {
     const dec = new TextDecoder();
     for await (const chunk of proc.stderr) stderr = (stderr + dec.decode(chunk, { stream: true })).slice(-65536);
+    stderr += dec.decode();
   })().catch(() => {});
+  const stderrReason = () => (host.os === "windows" ? stripClixml(stderr) : stderr).trim();
   const cleanSocket = () => { try { rmSync(localSocket, { force: true }); } catch {} };
   let closing = false;
   let killTimer: NodeJS.Timeout | undefined;
@@ -521,13 +659,13 @@ export async function startRemote(cfg: FleetConfig, sel: string, opts: RemoteWeb
     if (closing) return;
     closing = true;
     try { proc.stdin.end(); } catch {}
-    killTimer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 5000);
+    killTimer = setTimeout(() => { try { proc.kill(windows ? "SIGTERM" : "SIGKILL"); } catch {} }, 5000);
   };
   const exited = proc.exited.then(async (code) => {
     clearTimeout(killTimer);
     cleanSocket();
     await errDone;
-    return { code, stderr: (host.os === "windows" ? stripClixml(stderr) : stderr).trim() };
+    return { code, stderr: stderrReason() };
   });
 
   // Read stdout until the ready line, then keep draining it.
@@ -537,7 +675,8 @@ export async function startRemote(cfg: FleetConfig, sel: string, opts: RemoteWeb
     if (settled) return;
     settled = true;
     stopSsh();
-    ready.reject(new Error(`${host.name}: the VNC server was not ready after ${READY_TIMEOUT_MS / 1000} s`));
+    const reason = stderrReason();
+    ready.reject(new Error(`${host.name}: the VNC server was not ready after ${READY_TIMEOUT_MS / 1000} s${reason ? `: ${reason}` : ""}`));
   }, READY_TIMEOUT_MS);
   const readyLine = new RegExp(`^${READY} (tightvnc|x11vnc|wayvnc|screensharing)$`);
   const layout: string[] = [];
@@ -588,8 +727,11 @@ export interface RemoteActionResult { host: string; ok: boolean; kind?: RemoteKi
 
 const WINDOWS_INSTALL = `$ErrorActionPreference='Stop'
 ${WINDOWS_TIGHTVNC}
+$fleetLock=Enter-FleetVncLock
+try {
 $note='TightVNC was already installed'
-if(-not (Get-Service $fleetSvc -ErrorAction SilentlyContinue)){
+$problem=Get-FleetVncProblem
+if($problem){
   $wg=(Get-Command winget -ErrorAction SilentlyContinue).Source
   # An ssh login often lacks WindowsApps on PATH; winget.exe still sits in the App Installer package.
   if(-not $wg){
@@ -598,16 +740,21 @@ if(-not (Get-Service $fleetSvc -ErrorAction SilentlyContinue)){
   }
   if(-not $wg){ throw 'winget is not available on this host; install the TightVNC server by hand, then rerun install' }
   # The MSI properties keep the service loopback only from its first start.
-  & $wg install --id GlavSoft.TightVNC -e --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --override '/quiet /norestart ADDLOCAL=Server SET_LOOPBACKONLY=1 VALUE_OF_LOOPBACKONLY=1 SET_ALLOWLOOPBACK=1 VALUE_OF_ALLOWLOOPBACK=1 SET_ACCEPTHTTPCONNECTIONS=1 VALUE_OF_ACCEPTHTTPCONNECTIONS=0 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=1 SET_RFBPORT=1 VALUE_OF_RFBPORT=${REMOTE_WINDOWS_PORT}' | Out-Null
+  # A registered service with a missing executable needs reinstalling even if winget knows the package.
+  $repair=@()
+  if(Get-Service $fleetSvc -ErrorAction SilentlyContinue){ $repair=@('--force') }
+  & $wg install @repair --id GlavSoft.TightVNC -e --silent --disable-interactivity --accept-package-agreements --accept-source-agreements --override '/quiet /norestart ADDLOCAL=Server SET_LOOPBACKONLY=1 VALUE_OF_LOOPBACKONLY=1 SET_ALLOWLOOPBACK=1 VALUE_OF_ALLOWLOOPBACK=1 SET_ACCEPTHTTPCONNECTIONS=1 VALUE_OF_ACCEPTHTTPCONNECTIONS=0 SET_USEVNCAUTHENTICATION=1 VALUE_OF_USEVNCAUTHENTICATION=1 SET_RFBPORT=1 VALUE_OF_RFBPORT=${REMOTE_WINDOWS_PORT}' | Out-Null
   $wgCode=$LASTEXITCODE
-  if(-not (Get-Service $fleetSvc -ErrorAction SilentlyContinue)){ throw "winget exited $wgCode and the tvnserver service is missing" }
+  $problem=Get-FleetVncProblem
+  if($problem){ throw "winget exited $wgCode; $problem" }
   $note='installed TightVNC'
 }
 try { Stop-Service $fleetSvc -Force -ErrorAction SilentlyContinue } catch {}
 Set-FleetVncConfig
 Clear-FleetVncPassword
 Set-Service $fleetSvc -StartupType Manual
-"$note; the tvnserver service is Manual and stopped, loopback only on port ${REMOTE_WINDOWS_PORT}"`;
+"$note; the tvnserver service is Manual and stopped, loopback only on port ${REMOTE_WINDOWS_PORT}"
+} finally { $fleetLock.ReleaseMutex(); $fleetLock.Dispose() }`;
 
 /** Install the host's VNC server. Windows: TightVNC through winget, set to a
  *  Manual, stopped, loopback-only service. Linux: x11vnc or wayvnc for the
@@ -655,10 +802,14 @@ export async function stopRemote(cfg: FleetConfig, sel: string): Promise<RemoteA
   if (host.os === "windows") {
     const r = await exec(host, `$ErrorActionPreference='Stop'
 ${WINDOWS_TIGHTVNC}
-if(-not (Get-Service $fleetSvc -ErrorAction SilentlyContinue)){ 'TightVNC is not installed'; return }
-Stop-Service $fleetSvc -Force
-Clear-FleetVncPassword
-'tvnserver stopped; its password is scrambled'`, "powershell", { timeoutMs: 60_000 });
+# Outwait the disconnected owner's watchdog, but do not interrupt a live session.
+$fleetLock=Enter-FleetVncLock 9000
+try {
+  if(-not (Get-Service $fleetSvc -ErrorAction SilentlyContinue)){ 'TightVNC is not installed'; return }
+  Stop-Service $fleetSvc -Force
+  Clear-FleetVncPassword
+  'tvnserver stopped; its password is scrambled'
+} finally { $fleetLock.ReleaseMutex(); $fleetLock.Dispose() }`, "powershell", { timeoutMs: 60_000 });
     return { host: host.name, ok: r.ok, kind: "tightvnc", detail: (r.ok ? r.stdout : r.stderr || r.stdout).trim() || `exit ${r.code}` };
   }
   const r = await exec(host, `n=0

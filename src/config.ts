@@ -35,6 +35,7 @@ export interface Host {
   disable?: HostFeature[]; // fleet commands refused on this host (on top of the top-level `disable`)
   enable?: HostFeature[];  // features re-allowed on this host although the top-level `disable` lists them
   settings?: HostSettings; // per-host overrides of the top-level `defaults`
+  cuBackend?: "cua" | "winhand"; // what `fleet cu` drives on this host; default cua
 }
 /** Command families a host can refuse. Each names the fleet commands it covers;
  *  internal ssh use by other commands is not gated. */
@@ -630,7 +631,7 @@ export function validateConfig(cfg: FleetConfig, path: string): void {
     const h = record(rawHost, `hosts.${name}`) as unknown as Host;
     knownKeys(h as unknown as Record<string, unknown>,
       ["name", "ssh", "os", "transport", "gpu", "wsl", "winShell", "python", "services", "health", "cdp", "deploy", "proxy", "android",
-        "hostKeyAlias", "sudo", "disable", "enable", "settings"],
+        "hostKeyAlias", "sudo", "disable", "enable", "settings", "cuBackend"],
       `hosts.${name}`);
     featureList(h.disable, `hosts.${name}.disable`);
     featureList(h.enable, `hosts.${name}.enable`);
@@ -676,6 +677,10 @@ export function validateConfig(cfg: FleetConfig, path: string): void {
       fail(`hosts.${name}: winShell must be one of ${[...WIN_SHELLS].join("|")} (got '${h.winShell}')`);
     if (h.winShell && h.os !== "windows")
       fail(`hosts.${name}: winShell is only valid for windows hosts`);
+    if (h.cuBackend !== undefined && h.cuBackend !== "cua" && h.cuBackend !== "winhand")
+      fail(`hosts.${name}.cuBackend must be cua or winhand (got '${String(h.cuBackend)}')`);
+    if (h.cuBackend === "winhand" && h.os !== "windows")
+      fail(`hosts.${name}.cuBackend winhand is only valid for windows hosts`);
     for (const [sn, rawService] of Object.entries(optionalRecord(h.services, `hosts.${name}.services`))) {
       const svc = record(rawService, `hosts.${name}.services.${sn}`) as unknown as Service;
       knownKeys(svc as unknown as Record<string, unknown>, ["type", "name"], `hosts.${name}.services.${sn}`);
@@ -751,6 +756,8 @@ export function validateConfig(cfg: FleetConfig, path: string): void {
       fail(`routes.${rn}: unknown host '${name}' (have: ${Object.keys(cfg.hosts).join(", ")})`);
     const oses = new Set(route.prefer.map((name) => cfg.hosts[name]!.os));
     if (oses.size !== 1) fail(`routes.${rn}: all transports must target the same OS`);
+    if (new Set(route.prefer.map(name => cfg.hosts[name]!.cuBackend ?? "cua")).size !== 1)
+      fail(`routes.${rn}: all transports must use the same cuBackend (${route.prefer.join(", ")})`);
     // A route picks its transports at run time, so a feature allowed on one
     // transport and refused on another would depend on which link is up. This
     // judges the config alone: the policy file is not part of the config.

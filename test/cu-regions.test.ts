@@ -145,7 +145,7 @@ test("a refused capture-bound click fails and is not retried", async () => {
 
 test.each(["linux", "windows"] as const)("a lost %s region click keeps its unknown outcome and is not retried", async (os) => {
   let calls = 0;
-  const promise = cuAct({ hosts: { local: { ...host, os } } }, "local", "Fixture", "click", {},
+  const r = await cuAct({ hosts: { local: { ...host, os } } }, "local", "Fixture", "click", {},
     { region: { text: "Save" } }, { snapshot, exec: async () => {
       calls++;
       return { ...ok, ok: false, code: 1, stdout: [
@@ -154,11 +154,84 @@ test.each(["linux", "windows"] as const)("a lost %s region click keeps its unkno
         "__FLEET_END__", "__FLEET_HASH__B|bb", "__FLEET_HASH__C|bb",
       ].join("\n") };
     } });
-  const error = await promise.then(() => undefined, (error: Error) => error);
-  expect(error?.message).toContain("the click outcome is unknown; inspect the window before sending more input");
-  expect(error?.message).not.toContain("nothing was clicked");
+  expect(r).toMatchObject({ unconfirmed: true, effect: "indeterminate", result: { ok: false } });
+  expect(r.result.stderr).toContain("the click outcome is unknown; inspect the window before sending more input");
+  expect(r.result.stderr).not.toContain("nothing was clicked");
   expect(calls).toBe(1);
 });
+
+test.each([true, false])("Mac label click uses only the refreshed session token (available: %s)", async (available) => {
+  const fixture = await cuaFixture();
+  try {
+    const r = await cuAct({ hosts: { local: { ...host, os: "mac" } } }, "local", "Fixture", "click", {},
+      { settleMs: 0, element: { label: "Save" } }, {
+        snapshot,
+        elements: async (_c, _s, _q, _o, deps) => ({ host: "local", target: deps!.target!, result: ok, total: 1, available: true,
+          elements: [{ index: 4, token: "s000000aa:4", role: "Button", label: "Save", actions: [] }] }),
+        exec: await viaBash({ ...fixture.env, CUA_FIXTURE_NO_TOKEN: available ? "" : "1" }),
+      });
+    if (!available) {
+      expect(r.refusal).toContain("no token");
+      const steps: Array<{ name?: string }> = await fixture.read("session");
+      expect(steps.map((step) => step.name)).not.toContain("click");
+      return;
+    }
+    expect(r.result.ok, r.result.stderr).toBe(true);
+    expect(r.effect).toBe("changed");
+    expect(await fixture.read("events")).toEqual([{ tool: "click", payload: { pid: 42, window_id: 7, element_token: "s000000ab:1" } }]);
+  } finally { await fixture.cleanup(); }
+});
+
+for (const kind of ["label", "region"] as const) {
+  test(`${kind} dispatch refuses after delayed observation`, async () => {
+    const fixture = await cuaFixture();
+    try {
+      const opts = kind === "label" ? { element: { label: "Save" } } : { region: { text: "Save" } };
+      const run = await viaBash({ ...fixture.env, CUA_FIXTURE_REGIONS: JSON.stringify(raw), CUA_FIXTURE_STALL_OBSERVE: kind });
+      const action = cuAct(cfg, "local", "Fixture", "click", {}, { settleMs: 0, ...opts }, {
+        snapshot,
+        elements: async (_c, _s, _q, _o, deps) => ({ host: "local", target: deps!.target!, result: ok, total: 1, available: true,
+          elements: [{ index: 1, token: "old:1", role: "Button", label: "Save", actions: [] }] }),
+        exec: (host, script) => run(host, script.replace(/^_fleet_dispatch_until=.*$/m,
+          "_fleet_dispatch_until=$(python3 -c 'import time; print(time.monotonic()+0.7)')")),
+      });
+      if (kind === "region") await expect(action).rejects.toThrow("deadline elapsed before input");
+      else expect((await action).refusal).toContain("deadline elapsed before input");
+      const steps: Array<{ name?: string }> = await fixture.read("session");
+      expect(steps.map((step) => step.name)).toContain(kind === "region" ? "parse_visual_regions" : "get_window_state");
+      expect(await Bun.file(`${fixture.root}/events.json`).exists()).toBe(false);
+    } finally { await fixture.cleanup(); }
+  });
+
+  test.each([
+    ["missing", {}],
+    ["wrong version", { jsonrpc: "1.0", result: { structuredContent: { effect: "confirmed" } } }],
+    ["string ID", { id: "3", result: { structuredContent: { effect: "confirmed" } } }],
+    ["null result", { result: null }],
+    ["empty tool result", { result: {} }],
+    ["malformed tool content", { result: { content: [{ type: "text" }] } }],
+    ["malformed error", { error: { code: "oops", message: "error" } }],
+    ["both result and error", { result: { content: [] }, error: { code: -32603, message: "error" } }],
+    ["unknown tool result", { result: { isError: true, structuredContent: { effect: "changed", execution_state: "unknown" } } }],
+    ["unknown error data", { error: { code: -32603, message: "error", data: { execution_state: "unknown" } } }],
+    ["lost", undefined],
+  ] as const)(`${kind} dispatch reports an unconfirmed receipt for a %s response after sending input`, async (_name, wire) => {
+    const fixture = await cuaFixture();
+    try {
+      const opts = kind === "label" ? { element: { label: "Save" } } : { region: { text: "Save" } };
+      const r = await cuAct(cfg, "local", "Fixture", "click", {}, { settleMs: 0, ...opts }, {
+        snapshot,
+        elements: async (_c, _s, _q, _o, deps) => ({ host: "local", target: deps!.target!, result: ok, total: 1, available: true,
+          elements: [{ index: 1, token: "old:1", role: "Button", label: "Save", actions: [] }] }),
+        exec: await viaBash({ ...fixture.env, CUA_FIXTURE_REGIONS: JSON.stringify(raw),
+          ...(wire ? { CUA_FIXTURE_MCP_INPUT_REPLY: JSON.stringify(wire) } : { CUA_FIXTURE_DROP_INPUT_REPLY: "1" }) }),
+      });
+      expect(r).toMatchObject({ unconfirmed: true, effect: "indeterminate", result: { ok: false } });
+      expect(r.reason).toMatch(/inspect the window/);
+      expect(await fixture.read("events")).toHaveLength(1);
+    } finally { await fixture.cleanup(); }
+  });
+}
 
 test("region clicks reject other addressing and non-click tools before any remote call", async () => {
   const exec = async () => { throw new Error("must not run"); };

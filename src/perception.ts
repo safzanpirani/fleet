@@ -11,6 +11,7 @@
  * authorizes at most one action. A refused capture-bound click is never
  * retried without the binding.
  */
+import { CU_PY_READ_RPC } from "./cu-wire.ts";
 
 /** Line prefix for every event the remote program prints. */
 export const PV_SENTINEL = "__FLEET_PV__";
@@ -256,37 +257,41 @@ export interface RegionProgramConfig {
  *  path. A lost session after
  *  the click was sent reports the outcome as unknown and never resends. */
 export const REGION_PY = String.raw`
-import base64, json, os, subprocess, sys, threading
+import base64, json, os, subprocess, sys, threading, time
 S = "${PV_SENTINEL}"
 def emit(kind, value):
     sys.stdout.write(S + kind + "|" + (value if isinstance(value, str) else json.dumps(value)) + "\n"); sys.stdout.flush()
 def fail(code, message, rc=3):
     emit("error", {"code": code, "message": message}); sys.exit(rc)
 fcd, cfg = sys.argv[1], json.loads(base64.b64decode(sys.argv[2]).decode())
+deadline = float(os.environ.get("FLEET_CU_DISPATCH_UNTIL", "inf"))
+def expired(): return time.monotonic() >= deadline
+def refuse_deadline(): fail("deadline_elapsed", "desktop request deadline elapsed before input")
+if expired(): refuse_deadline()
 if len(sys.argv) > 3: cfg["shot"] = sys.argv[3]
 sock = None
 try:
-    for line in subprocess.run([fcd, "status"], capture_output=True, text=True, timeout=20).stdout.splitlines():
+    for line in subprocess.run([fcd, "status"], capture_output=True, text=True, timeout=min(20, max(0.001, deadline-time.monotonic()))).stdout.splitlines():
         if line.strip().startswith("socket:"): sock = line.split(":", 1)[1].strip(); break
 except Exception: pass
+if expired(): refuse_deadline()
 if not sock: fail("session_unavailable", "cua-driver status names no daemon socket; is the daemon running?")
 try:
     p = subprocess.Popen([fcd, "mcp", "--socket", sock], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 except OSError as e: fail("session_unavailable", str(e))
-watchdog = threading.Timer(150, p.kill); watchdog.daemon = True; watchdog.start()
+watchdog = threading.Timer(min(150, max(0, deadline-time.monotonic())), p.kill); watchdog.daemon = True; watchdog.start()
 n = [0]
-def call(method, params):
+${CU_PY_READ_RPC}
+def call(method, params, mutation=False):
     n[0] += 1
+    message = (json.dumps({"jsonrpc":"2.0", "id":n[0], "method":method, "params":params}) + "\n").encode()
+    if mutation and expired(): refuse_deadline()
     try:
-        p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": n[0], "method": method, "params": params}) + "\n").encode()); p.stdin.flush()
+        p.stdin.write(message); p.stdin.flush()
     except OSError: return None
-    while True:
-        line = p.stdout.readline()
-        if not line: return None
-        try: m = json.loads(line)
-        except ValueError: continue
-        if m.get("id") == n[0]: return m
-def tool(name, args): return call("tools/call", {"name": name, "arguments": args})
+    reply, _ = read_rpc_reply(p.stdout, n[0], method)
+    return reply
+def tool(name, args, mutation=False): return call("tools/call", {"name": name, "arguments": args}, mutation)
 def payload(reply):
     r = (reply or {}).get("result") or {}
     sc = r.get("structuredContent")
@@ -299,17 +304,20 @@ def done(rc):
     except Exception: pass
     os._exit(rc)
 init = call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fleet", "version": "1"}})
+if expired(): refuse_deadline()
 if not init or "result" not in init: p.kill(); fail("session_unavailable", "cua-driver mcp did not initialize")
 p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'); p.stdin.flush()
 cap_args = {"pid": cfg["pid"], "window_id": cfg["window_id"], "include_accessibility_tree": False}
 if cfg.get("shot"): cap_args["screenshot_out_file"] = cfg["shot"]
 cap = tool("get_window_state", cap_args)
+if expired(): refuse_deadline()
 if cap is None: emit("error", {"code": "session_unavailable", "message": "the session closed during the capture"}); done(3)
 cp = payload(cap)
 emit("capture", {k: cp.get(k) for k in ("capture_id", "screenshot_width", "screenshot_height", "window_bounds", "code", "message")})
 if not cp.get("capture_id"):
     emit("error", {"code": cp.get("code") or "capture_failed", "message": cp.get("message") or "get_window_state returned no capture_id"}); done(3)
 parsed = tool("parse_visual_regions", {"capture_id": cp["capture_id"], "options": cfg.get("options") or {}})
+if expired(): refuse_deadline()
 if parsed is None: emit("error", {"code": "session_unavailable", "message": "the session closed during the parse"}); done(3)
 emit("regions", json.dumps(parsed, separators=(",", ":")))
 pp = payload(parsed)
@@ -338,8 +346,8 @@ emit("pick", {"region": chosen})
 b = chosen["bounds"]
 args = dict(cfg["click"]["args"])
 args.update({"x": b["x"] + (b["width"] - 1) // 2, "y": b["y"] + (b["height"] - 1) // 2, "capture_id": cp["capture_id"]})
-reply = tool(cfg["click"]["tool"], args)
-if reply is None: emit("error", {"code": "session_lost", "message": "the session closed during the click; its outcome is unknown"}); done(1)
+reply = tool(cfg["click"]["tool"], args, mutation=True)
+if reply is None or expired(): emit("error", {"code": "session_lost", "message": "the click reply was lost, malformed, or expired; its outcome is unknown"}); done(125)
 emit("click", json.dumps(reply, separators=(",", ":")))
 r = reply.get("result") or {}
 done(1 if reply.get("error") or r.get("isError") else 0)
@@ -394,10 +402,12 @@ export function regionPs(): string {
     `  $b = $chosen.bounds`,
     `  $x = [int]$b.x + [Math]::Floor(([int]$b.width - 1) / 2); $y = [int]$b.y + [Math]::Floor(([int]$b.height - 1) / 2)`,
     `  $clickArgs = ($cfg.click.args | ConvertTo-Json -Compress -Depth 10).TrimEnd('}') + ',"x":' + $x + ',"y":' + $y + ',"capture_id":"' + $cp.capture_id + '"}'`,
-    `  $reply = Send-FleetCua 'tools/call' ('{"name":"' + $cfg.click.tool + '","arguments":' + $clickArgs + '}')`,
-    `  if ($null -eq $reply) { $script:fcuP = $null; Write-FleetPv 'error' '{"code":"session_lost","message":"the session closed during the click; its outcome is unknown"}'; $global:LASTEXITCODE = 1; return }`,
+    `  $reply = Invoke-FleetCua $cfg.click.tool $clickArgs`,
+    `  $code = $LASTEXITCODE`,
+    `  if ($code -eq 123) { Write-FleetPv 'error' '{"code":"deadline_elapsed","message":"click was not sent before the desktop deadline"}'; return }`,
+    `  if ($code -eq 125) { Write-FleetPv 'error' '{"code":"session_lost","message":"the click reply was lost, malformed, or expired; its outcome is unknown"}'; return }`,
     `  Write-FleetPv 'click' $reply`,
-    `  $global:LASTEXITCODE = if ($reply -match '^\\s*\\{"jsonrpc":"2\\.0","id":\\d+,"error"' -or $reply -match '(?<!\\\\)"isError":\\s*true') { 1 } else { 0 }`,
+    `  $global:LASTEXITCODE = $code`,
     `}`,
   ].join("\n");
 }

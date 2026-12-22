@@ -21,7 +21,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, openSync, rmSync } from "node:fs";
 import { dlopen, FFIType } from "bun:ffi";
-import type { FileSink } from "bun";
+import type { FileSink, Socket } from "bun";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { activeConfig, activePolicy, assertFeature, featureRefusal, hostKeyOpts, loadPolicy, POLICY_PATH, type FleetConfig, type FleetPolicy, type Host } from "./config.ts";
@@ -410,16 +410,18 @@ export async function runWinSessionBroker(host: Host, deps: BrokerDeps = {}): Pr
     finally { starting = undefined; }
   };
 
+  type Client = { buf: string; decoder: TextDecoder; handled: boolean; closed: boolean; replyPending?: boolean; out?: Uint8Array };
   // A socket write can take only part of a large reply; the rest goes out as
   // the socket drains, and only then does the socket close.
-  const flush = (sock: import("bun").Socket<{ buf: string; replyPending?: boolean; out?: Uint8Array }>) => {
+  const flush = (sock: Socket<Client>) => {
     const out = sock.data.out;
     if (!out) return;
     const n = sock.write(out);
     sock.data.out = n < out.length ? out.subarray(Math.max(0, n)) : undefined;
     if (!sock.data.out) sock.end();
   };
-  const reply = (sock: import("bun").Socket<{ buf: string; replyPending?: boolean; out?: Uint8Array }>, body: object) => {
+  const reply = (sock: Socket<Client>, body: object) => {
+    if (sock.data.closed) return;
     if (!sock.data.replyPending) { sock.data.replyPending = true; activeReplies++; }
     clearTimeout(idle);
     sock.data.out = new TextEncoder().encode(JSON.stringify(body));
@@ -427,11 +429,13 @@ export async function runWinSessionBroker(host: Host, deps: BrokerDeps = {}): Pr
   };
   const BUSY = { busy: true, stdout: "", stderr: "", code: 0 };
 
-  const server = (() => { try { return Bun.listen<{ buf: string; decoder: TextDecoder; handled: boolean; replyPending?: boolean; out?: Uint8Array }>({
+  const server = (() => { try { return Bun.listen<Client>({
     unix: path,
     socket: {
-      open(sock) { sock.data = { buf: "", decoder: new TextDecoder(), handled: false }; },
+      open(sock) { sock.data = { buf: "", decoder: new TextDecoder(), handled: false, closed: false }; },
       close(sock) {
+        sock.data.closed = true;
+        sock.data.out = undefined;
         if (sock.data.replyPending) { activeReplies--; armIdle(); }
       },
       drain(sock) { flush(sock); },
@@ -446,17 +450,21 @@ export async function runWinSessionBroker(host: Host, deps: BrokerDeps = {}): Pr
         if (busy) { reply(sock, BUSY); return; }
         busy = true;
         clearTimeout(idle);
-        const acceptedAt = Date.now();
+        const acceptedAt = performance.now();
         try {
           // Root may refuse exec after this broker started. Nothing has run,
           // so the busy reply is honest, and the session's login goes too.
           const refused = await sessionRefusal(host, activeConfig(), deps.policyFile);
           if (refused) { session?.kill(); reply(sock, { ...BUSY, stderr: `fleet: ${refused}`, code: 1 }); return; }
+          if (sock.data.closed) return;
           // A session that cannot start has run nothing, so the caller may
           // safely fall back to the one-shot path.
           let s: BrokerSession;
           try { s = await ensure(); } catch { reply(sock, BUSY); return; }
-          const left = req.timeoutMs > 0 ? req.timeoutMs - (Date.now() - acceptedAt) : 0;
+          // A startup wait may outlive its caller. After dispatch, a lost
+          // receipt is still unknown; never replay or pretend we canceled it.
+          if (sock.data.closed) return;
+          const left = req.timeoutMs > 0 ? req.timeoutMs - (performance.now() - acceptedAt) : 0;
           if (req.timeoutMs > 0 && left <= 0) {
             reply(sock, { stdout: "", stderr: "", code: 124, timedOut: true });
             return;

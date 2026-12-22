@@ -345,21 +345,59 @@ test("window failures use player stderr and deadlines abort stalled playback", a
   let killed = false;
   let deadlineRemoved = false;
   const exited = new Promise<number>(resolve => { finish = resolve; });
-  await runWebcamStream({ ...meta, vo: "window", durationS: 1 }, () => ({
-    ...producer([]), exited, kill() { killed = true; finish(137); },
+  const result = await runWebcamStream({ ...meta, vo: "window", durationS: 1 }, () => ({
+    ...producer([], 0, "frame=1\nprogress=continue\n"), exited, kill() { killed = true; finish(137); },
   }), {
     setDeadline(handler, ms) { expect(ms).toBe(1000); deadline = handler; return () => { deadlineRemoved = true; }; },
     spawnWindowPlayer: async (_title, _stream, signal) => {
       const done = new Promise<{ code: number; stderr: string }>(resolve => {
         signal.addEventListener("abort", () => resolve({ code: 137, stderr: "" }), { once: true });
       });
-      deadline();
+      queueMicrotask(deadline);
       return done;
     },
   });
+  expect(result.frames).toBe(1);
   expect(killed).toBe(true);
   expect(deadlineRemoved).toBe(true);
 });
+
+test("a timed window stream without an encoded frame fails even if player launch succeeded", async () => {
+  let deadline!: () => void;
+  await expect(runWebcamStream({ ...meta, vo: "window", durationS: 1 }, () => ({
+    ...producer([], 0, "frame=0\nprogress=continue\ncamera stalled\n"),
+    stdout: new ReadableStream<Uint8Array>(),
+    exited: new Promise(() => {}),
+  }), {
+    setDeadline(handler) { deadline = handler; return () => {}; },
+    spawnWindowPlayer: () => { queueMicrotask(deadline); return new Promise(() => {}); },
+  })).rejects.toThrow("before --for elapsed: camera stalled");
+});
+
+for (const [vo, frame] of [["kitty", ONE_PX_PNG], ["text", new Uint8Array(12)]] as const) {
+  test(`${vo} deadline requires one complete frame; quitting before it is clean`, async () => {
+    const stream = (bytes: Uint8Array | null, quit = false) => {
+      let deadline!: () => void;
+      let input!: (chunk: Uint8Array) => void;
+      return runWebcamStream({ ...meta, vo, durationS: 1 }, () => ({
+        ...producer([], 0, "camera waiting"),
+        stdout: new ReadableStream<Uint8Array>({ start(c) { if (bytes) c.enqueue(bytes); } }),
+        exited: new Promise(() => {}),
+      }), {
+        ...terminalIo,
+        setDeadline(handler) { deadline = handler; return () => {}; },
+        onInput(handler) { input = handler; return () => {}; },
+        write(line) {
+          if (bytes ? /a=T|▀/.test(line) : line.includes("?1049h"))
+            queueMicrotask(() => quit ? input(new Uint8Array([0x71])) : deadline());
+        },
+      });
+    };
+    await expect(stream(null)).rejects.toThrow("before --for elapsed: camera waiting");
+    expect((await stream(frame)).frames).toBe(1);
+    expect((await stream(null, true)).frames).toBe(0);
+  });
+}
 
 test("paused Kitty resize redraws the displayed image, not the pending camera frame", async () => {
   let input!: (chunk: Uint8Array) => void;
@@ -513,6 +551,30 @@ test("Windows webcam bootstrap reads only a framed source line before giving std
   expect(windows).toContain("/T /F");
   expect(webcamStreamScript("mac", "0", { vo: "kitty" }).cmd).not.toContain("-vsync");
 });
+
+test.skipIf(process.platform !== "win32" && process.env.FLEET_CU_TEST_MAIN !== "1")("Windows webcam bridge forwards progress before the producer exits", async () => {
+  const child = "[Console]::Error.WriteLine('frame=1'); [Console]::Error.Flush(); [void]([Threading.ManualResetEvent]::new($false).WaitOne())";
+  const encodedChild = Buffer.from(child, "utf16le").toString("base64");
+  const bridge = powerShellSource(webcamStreamScript("windows", "Fixture", { vo: "window", durationS: 1 }).cmd)
+    .replace(/^\$ff=.*$/m, '$ff=(Get-Process -Id $PID).Path')
+    .replace("$si.Arguments=$quoted -join ' '", `$si.Arguments='-NoProfile -NonInteractive -EncodedCommand ${encodedChild}'`);
+  const encodedBridge = Buffer.from("$fleetControl=[Console]::OpenStandardInput()\n" + bridge, "utf16le").toString("base64");
+  const probe = [
+    "$ErrorActionPreference='Stop'", '$si=[Diagnostics.ProcessStartInfo]::new()',
+    '$si.FileName=(Get-Process -Id $PID).Path', `$si.Arguments='-NoProfile -NonInteractive -EncodedCommand ${encodedBridge}'`,
+    '$si.UseShellExecute=$false; $si.RedirectStandardInput=$true; $si.RedirectStandardError=$true',
+    '$p=[Diagnostics.Process]::Start($si)',
+    'try { $read=$p.StandardError.ReadLineAsync(); if(-not $read.Wait(4000)){throw "no live progress"}',
+    'if($read.Result -ne "frame=1" -or $p.HasExited){throw ("unexpected live progress: " + $read.Result)}',
+    '$p.StandardInput.Close(); if(-not $p.WaitForExit(4000)){throw "bridge did not stop"}; Write-Output "frame=1 while running"',
+    '} finally { if(-not $p.HasExited){$p.Kill()}; $p.Dispose() }',
+  ].join("\n");
+  const args = process.env.FLEET_CU_TEST_MAIN === "1" ? ["fleet", "exec", "--raw", "main", probe]
+    : ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(probe, "utf16le").toString("base64")];
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe", timeout: 11000 });
+  const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  expect({ code, stdout: stdout.trim(), stderr }).toEqual({ code: 0, stdout: "frame=1 while running", stderr: "" });
+}, 12000);
 
 test("webcam producer uses a fresh SSH session and a separate Windows control bootstrap", async () => {
   const winCfg = { hosts: { win: { name: "win", ssh: "fake-webcam-win", os: "windows", winShell: "powershell" } } } as FleetConfig;

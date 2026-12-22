@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import {
-  cuAct, cuElements, cuElementSupport, cuPickElement, cuReplyRefusal, cuRun, sameRole, cuReplyText, cuResolveTargetFrom, cuVerify,
-  parseCuElements, takeInlineImages,
+  cuAct, cuBatch, cuElements, cuElementSupport, cuPickElement, cuReplyRefusal, cuRun, sameRole, cuReplyText, cuResolveTargetFrom, cuVerify,
+  cuWinSession, parseCuElements, takeInlineImages,
 } from "../src/core.ts";
 import type { CuElement, CuSnapshot } from "../src/core.ts";
 import type { FleetConfig, Host } from "../src/config.ts";
@@ -64,6 +64,18 @@ describe("session replies", () => {
     expect(cuReplyRefusal('{"status":"refused","refusal":{"code":"menu_path_unavailable"}}')).toContain("refused");
     expect(cuReplyRefusal('{"effect":"unverifiable","route":"accessibility"}')).toBeUndefined();
     expect(cuReplyRefusal("plain text")).toBeUndefined();
+  });
+
+  test("foreground failure keeps the actual HWND message and does not advise another route", () => {
+    const text = "foreground_unavailable: exact target HWND 0xb0818, actual foreground HWND 0x74087e; no input was sent";
+    const legacy = envelope({ isError: true, content: [{ type: "text", text }] });
+    expect(cuReplyRefusal(legacy)).toContain(`foreground_blocked: ${text}`);
+    expect(cuReplyRefusal(legacy)).toContain("bring the exact target HWND");
+    expect(cuReplyRefusal(legacy)).not.toContain("--foreground");
+    const modern = envelope({ isError: true, structuredContent: { refusal: { code: "foreground_blocked", message: text } } });
+    expect(cuReplyRefusal(modern)).toBe(cuReplyRefusal(legacy));
+    expect(cuReplyRefusal(envelope({ isError: true, content: [{ type: "text", text: "driver refused without a code" }] })))
+      .toContain("driver refused without a code");
   });
 
   test("roles match across Windows and macOS naming", () => {
@@ -156,7 +168,7 @@ describe("Windows session transport", () => {
     expect(script).toContain("mcp --socket \\\\.\\pipe\\cua-driver");
     expect(script).toContain(`Invoke-FleetCua 'click' '{"x":5,"y":5,"pid":42,"window_id":7}'`);
     expect(script.match(/Invoke-FleetCua 'get_window_state'/g)?.length).toBe(3);
-    expect(script.indexOf("Stop-FleetCua\n")).toBeGreaterThan(script.indexOf("$hC"));
+    expect(script.lastIndexOf("Stop-FleetCua\n")).toBeGreaterThan(script.indexOf("$hC"));
     expect(JSON.parse(r.driverOutput)).toEqual({ effect: "unverifiable", route: "accessibility" });
     expect(r.result.ok).toBe(true);
   });
@@ -171,7 +183,288 @@ describe("Windows session transport", () => {
     expect(r.refusal).toContain("delivery_failed");
     expect(r.result.stderr).toContain("--foreground");
   });
+
+  test("a single action preserves structured uncertainty despite changed pixels", async () => {
+    const r = await cuAct(cfg, "win", "Character Map", "press_key", { key: "a" }, {}, {
+      snapshot,
+      exec: async (h) => ({ ...ok, host: h.name, stdout: ["__FLEET_HASH__A|aa", "__FLEET_CAP__act|",
+        envelope({ isError: true, content: [{ type: "text", text: '{"execution_state":"unknown"}' }],
+          structuredContent: { effect: "changed" } }), "__FLEET_END__", "__FLEET_HASH__B|bb", "__FLEET_HASH__C|bb"].join("\n") }),
+    });
+    expect(r).toMatchObject({ unconfirmed: true, effect: "indeterminate", result: { ok: false } });
+    expect(r.refusal).toBeUndefined();
+    expect(r.result.stderr).toContain("inspect the window before issuing more input");
+  });
 });
+
+// Runs the generated PowerShell (including Invoke-FleetCua); substitute only
+// the driver transport. The opt-in Windows runner needs no desktop or driver.
+const ps = Bun.which("pwsh");
+const psMain = process.env.FLEET_CU_TEST_MAIN === "1";
+
+// The generated script's driver-path prelude joins $env:LOCALAPPDATA, which
+// pwsh on Linux and macOS leaves unset; give it the value Windows always has.
+const windowsEnv = "if (-not $env:LOCALAPPDATA) { $env:LOCALAPPDATA = [IO.Path]::GetTempPath() }\n";
+
+async function runPs(script: string) {
+  const args = psMain ? ["fleet", "exec", "--raw", "main", script]
+    : [ps!, "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(windowsEnv + script, "utf16le").toString("base64")];
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe", timeout: 12000, killSignal: "SIGKILL" });
+  const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  return { code, ok: code === 0, stdout, stderr };
+}
+const windowsTokenDriver = String.raw`
+$env:TEMP = [IO.Path]::GetTempPath()
+$script:fcuP = $true
+$script:fcuCli = $false
+$script:minted = ''
+function Stop-FleetCua {}
+function Send-FleetCua($method, $params) {
+  $msg = $params | ConvertFrom-Json
+  $args = $msg.arguments
+  if ($method -ne 'tools/call' -or $args.pid -ne 42 -or $args.window_id -ne 7) { throw 'wrong target' }
+  $script:fcuId++
+  $state = @{}
+  if ($msg.name -eq 'get_window_state') {
+    $script:minted = ''
+    if ($args.screenshot_out_file) {
+      [IO.File]::WriteAllText($args.screenshot_out_file, 'unchanged pixels')
+      [Console]::Error.WriteLine('bitmap')
+    } else {
+      $script:minted = 'this-connection:' + $script:fcuId
+      [Console]::Error.WriteLine('tree')
+      $state.elements = @(
+        @{element_index=1; element_token=$script:minted + ':1'; label='Copy list'; role='Button'},
+        @{element_index=2; element_token=$script:minted + ':2'; label='Copy'; role='Button'},
+        @{element_index=3; element_token=$script:minted + ':3'; label='Copy'; role='Button'})
+    }
+  } elseif ($msg.name -eq 'verify_state') {
+    [Console]::Error.WriteLine('check')
+    $script:minted = ''
+    $state.status = 'unsatisfied'
+  } else {
+    [Console]::Error.WriteLine($msg.name + ' ' + $args.element_token)
+    if (-not $script:minted -or $args.element_token -cne ($script:minted + ':3')) { $state = @{refusal='stale_element_token'} }
+    else { $state = @{route='accessibility'; effect='unverifiable'} }
+  }
+  $script:fcuResponse = [ordered]@{jsonrpc='2.0'; id=$script:fcuId; result=@{structuredContent=$state}}
+  return $script:fcuResponse | ConvertTo-Json -Compress -Depth 8
+}`;
+
+test.skipIf(!ps && !psMain)("Windows label actions capture, mint a fresh token, deliver once, then capture", async () => {
+  const run = async (nth?: number) => {
+    const r = await cuAct(cfg, "win", "Character Map", "click", {}, { settleMs: 0, element: { label: "copy", role: "AXButton", nth } }, {
+      snapshot,
+      elements: async () => { throw new Error("must not mint a token in a separate call"); },
+      exec: async (h, script) => ({ host: h.name, ...await runPs(script.replace(/^Start-FleetCua$/m, windowsTokenDriver)) }),
+    });
+    return r;
+  };
+  const picked = await run(2);
+  expect(picked.result.stderr.trim().split(/\r?\n/)).toEqual(["bitmap", "tree", "click this-connection:2:3", "bitmap"]);
+  expect(picked.result.ok).toBe(true);
+  expect(picked.element?.index).toBe(3);
+  expect(JSON.parse(picked.driverOutput)).toEqual({ route: "accessibility", effect: "unverifiable" });
+  const ambiguous = await run();
+  expect(ambiguous.result.stderr.trim().split(/\r?\n/)).toEqual(["bitmap", "tree", "bitmap"]);
+  expect(ambiguous.result.ok).toBe(false);
+  expect(ambiguous.refusal).toContain("2 elements match");
+});
+
+test.skipIf(!ps && !psMain)("Windows batch stops after a failed check and does not mint later tokens", async () => {
+  const input = { tool: "click", element: { label: "Copy", role: "Button", nth: 2 } } as const;
+  const r = await cuBatch(cfg, "win", "Character Map", [
+    input, { tool: "verify_state", args: { expect: [{ window: { exists: true } }] } }, input,
+  ], { settleMs: 0 }, {
+    snapshot,
+    exec: async (h, script) => ({ host: h.name, ...await runPs(script.replace(/^Start-FleetCua$/m, windowsTokenDriver)) }),
+  });
+  expect(r.result.ok).toBe(false);
+  expect(r.result.stderr.trim().split(/\r?\n/)).toEqual(["bitmap", "tree", "click this-connection:2:3", "check", "bitmap"]);
+  expect(r.actions.map((step) => step.status)).toEqual(["completed", "failed", "not_run"]);
+  expect(JSON.parse(r.actions[1]!.driverOutput)).toEqual({ status: "unsatisfied" });
+});
+
+test.skipIf(!ps && !psMain)("Windows batch stops on an unknown acknowledgement", async () => {
+  const input = { tool: "click", element: { label: "Copy", role: "Button", nth: 2 } } as const;
+  const unknown = windowsTokenDriver.replace("effect='unverifiable'", "status='unknown'");
+  const r = await cuBatch(cfg, "win", "Character Map", [input, input], { settleMs: 0 }, {
+    snapshot,
+    exec: async (h, script) => ({ host: h.name, ...await runPs(script.replace(/^Start-FleetCua$/m, unknown)) }),
+  });
+  expect(r.actions.map((step) => step.status)).toEqual(["unconfirmed", "not_run"]);
+  expect(r.result.stderr).toContain("inspect the window");
+  expect(r.result.stderr.match(/click this-connection/g)).toHaveLength(1);
+});
+
+test.skipIf(!ps && !psMain)("Windows MCP isError with unknown execution is unconfirmed", async () => {
+  const input = { tool: "click", element: { label: "Copy", role: "Button", nth: 2 } } as const;
+  const unknown = windowsTokenDriver.replace("effect='unverifiable'", "execution_state='unknown'")
+    .replace("result=@{structuredContent=$state}", "result=@{structuredContent=$state; isError=($state.execution_state -eq 'unknown')}");
+  const r = await cuBatch(cfg, "win", "Character Map", [input, input], { settleMs: 0 }, {
+    snapshot,
+    exec: async (h, script) => ({ host: h.name, ...await runPs(script.replace(/^Start-FleetCua$/m, unknown)) }),
+  });
+  expect(r.actions.map((step) => step.status)).toEqual(["unconfirmed", "not_run"]);
+  expect(r.result.stderr).toContain("inspect the window");
+  expect(r.result.stderr.match(/click this-connection/g)).toHaveLength(1);
+});
+
+test.each([-3_600_000, 3_600_000])("Windows admission uses the host clock sample (offset %i ms)", async (offset) => {
+  const hostMs = Date.now() + offset;
+  let cutoff: number | undefined;
+  await cuAct(cfg, "win", "Character Map", "press_key", { key: "Tab" }, { settleMs: 0 }, {
+    snapshot: async () => ({ ...await snapshot(), clock: { hostMs, receivedAt: performance.now() } }),
+    exec: async (h, script) => {
+      cutoff = Number(script.match(/(\d+)L - \[DateTimeOffset\]::UtcNow.ToUnixTimeMilliseconds/)?.[1]);
+      return { ...ok, host: h.name };
+    },
+  });
+  expect(cutoff).toBeGreaterThan(hostMs + 33_000);
+  expect(cutoff).toBeLessThanOrEqual(hostMs + 34_000);
+});
+
+for (const unknown of [false, true]) {
+  test.skipIf(!ps && !psMain)(`Windows region handles a reordered RPC error (unknown execution: ${unknown})`, async () => {
+    const failure = JSON.stringify({ error: { code: -32603, message: "click error", data: unknown ? { execution_state: "unknown" } : {} },
+      id: 99, jsonrpc: "2.0" });
+    const fixture = String.raw`
+$env:TEMP = [IO.Path]::GetTempPath()
+$script:fcuP = $true; $script:fcuCli = $false
+function Stop-FleetCua {}
+function Send-FleetCua($method, $params) {
+  $request = $params | ConvertFrom-Json
+  $args = $request.arguments
+  if ($args.pid -and ($args.pid -ne 42 -or $args.window_id -ne 7)) { throw 'wrong window' }
+  if ($request.name -eq 'get_window_state') {
+    if ($args.screenshot_out_file) { [IO.File]::WriteAllText($args.screenshot_out_file, 'pixels') }
+    $state = @{capture_id='capture-1'; screenshot_width=400; screenshot_height=300}
+  } elseif ($request.name -eq 'parse_visual_regions') {
+    $state = @{regions=@(@{id='text-1'; kind='text'; text='Save'; confidence=0.9; bounds=@{x=10; y=20; width=40; height=20}})}
+  } elseif ($request.name -eq 'click') {
+    if ($args.capture_id -ne 'capture-1') { throw 'missing capture binding' }
+    $reply = '${failure}'
+    $script:fcuResponse = $reply | ConvertFrom-Json
+    return $reply
+  } else { throw 'unexpected request' }
+  $script:fcuResponse = @{jsonrpc='2.0'; id=99; result=@{structuredContent=$state}}
+  return $script:fcuResponse | ConvertTo-Json -Depth 12 -Compress
+}`;
+    let remoteCode: number | undefined;
+    const r = await cuAct(cfg, "win", "Character Map", "click", {}, { settleMs: 0, region: { text: "Save" } }, {
+      snapshot,
+      exec: async (h, script) => {
+        const result = await runPs(script.replace(/^Start-FleetCua$/m, fixture));
+        remoteCode = result.code;
+        return { host: h.name, ...result };
+      },
+    });
+    expect(remoteCode).toBe(1);
+    expect(r.result.ok).toBe(false);
+    if (unknown) {
+      expect(r.unconfirmed).toBe(true);
+      expect(r.result.stderr).toContain("inspect the window");
+    } else {
+      expect(r.unconfirmed).toBeUndefined();
+      expect(r.refusal).toContain("click error");
+    }
+  });
+}
+
+test("a pixel from an old image cannot target a new owner, scale, size or overlapping dialog", async () => {
+  const original = await snapshot();
+  const win = original.windows[0]!;
+  const expectSize = { width: 400, height: 300, pid: 42, capture: { width: 400, height: 300 } };
+  let dispatched = false;
+  for (const change of [
+    { windows: [{ ...win, pid: 43 }] },
+    { maxImageDimension: 200 },
+    { windows: [{ ...win, height: 250 }] },
+    { windows: [win, { ...win, window_id: 8, z_index: 2 }] },
+  ]) {
+    await expect(cuAct(cfg, "win", "w7", "click", { x: 1, y: 2 }, { expectSize }, {
+      snapshot: async () => ({ ...original, ...change }),
+      exec: async () => { dispatched = true; return ok; },
+    })).rejects.toThrow("No input sent");
+  }
+  expect(dispatched).toBe(false);
+});
+
+test("a pixel click accepts an image one pixel off the predicted capture size", async () => {
+  const { stdout } = await cuAct(cfg, "win", "w7", "click", { x: 1, y: 2 }, { expectSize: { width: 400, height: 300, capture: { width: 399, height: 299 } } }, {
+    snapshot, exec: async () => { throw new Error("dispatched"); },
+  }).then(r => r.result, (e: Error) => ({ stdout: e.message }));
+  expect(stdout).toBe("dispatched");
+});
+
+test("verified Windows actions reject old tokens before contacting the host", async () => {
+  for (const [opts, payload] of [[{ element: { token: "old:3" } }, {}], [{}, { element_index: 3, snapshot_id: "old" }]] as const) {
+    await expect(cuAct(cfg, "win", "Character Map", "click", payload, opts, {
+      snapshot: async () => { throw new Error("must not contact the host"); },
+    })).rejects.toThrow("use --label");
+  }
+});
+
+test.skipIf(!ps && !psMain)("Windows MCP matches reordered envelopes and bounds silent replies without replay", async () => {
+  const driver = String.raw`
+while ($null -ne ($line = [Console]::ReadLine())) {
+  $r = $line | ConvertFrom-Json
+  if ($null -eq $r.id) { continue }
+  [IO.File]::AppendAllText($env:FLEET_CU_RPC_FIXTURE, $r.method + ';')
+  if (($env:FLEET_CU_RPC_MODE -eq 'init' -and $r.method -eq 'initialize') -or
+      ($env:FLEET_CU_RPC_MODE -eq 'act' -and $r.method -eq 'tools/call')) {
+    [void]([Threading.ManualResetEvent]::new($false).WaitOne())
+  }
+  [Console]::WriteLine('{"method":"notifications/message","jsonrpc":"2.0"}')
+  [Console]::WriteLine(('{"jsonrpc":"2.0","id":"' + $r.id + '","error":{"message":"wrong string ID"}}'))
+  if ($env:FLEET_CU_RPC_MODE -eq 'malformed' -and $r.method -eq 'tools/call') {
+    [Console]::WriteLine((@{jsonrpc='2.0'; id=$r.id} | ConvertTo-Json -Compress)); break
+  }
+  [Console]::WriteLine(('{"result":{"structuredContent":{"status":"ok"}},"id":' + $r.id + ',"jsonrpc":"2.0"}'))
+}`;
+  const cmd = `-NoProfile -NonInteractive -EncodedCommand ${Buffer.from(driver, "utf16le").toString("base64")}`;
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '$fcd = (Get-Process -Id $PID).Path',
+    '$env:FLEET_CU_RPC_FIXTURE = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())',
+    "try { foreach ($envMode in @('ok','init','act','malformed')) {",
+    '  $env:FLEET_CU_RPC_MODE = $envMode',
+    "  [IO.File]::WriteAllText($env:FLEET_CU_RPC_FIXTURE, '')",
+    cuWinSession(1750).replace(/'mcp --socket [^']*'/, `'${cmd}'`),
+    "  $reply = Invoke-FleetCua 'press_key' '{}'",
+    '  $code = $LASTEXITCODE; Stop-FleetCua',
+    '  @{mode=$envMode; reply=$reply; code=$code; calls=[IO.File]::ReadAllText($env:FLEET_CU_RPC_FIXTURE)} | ConvertTo-Json -Compress',
+    '} } finally { Remove-Item -LiteralPath $env:FLEET_CU_RPC_FIXTURE -Force -ErrorAction SilentlyContinue }',
+  ].join("\n");
+  const r = await runPs(script);
+  expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 0, stderr: "" });
+  const [success, init, act, malformed] = r.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  expect(success).toMatchObject({ mode: "ok", code: 0, calls: "initialize;tools/call;" });
+  expect(JSON.parse(cuReplyText(success.reply))).toEqual({ status: "ok" });
+  expect(init).toMatchObject({ mode: "init", code: 123, calls: "initialize;", reply: expect.stringContaining("was not sent") });
+  expect(act).toMatchObject({ mode: "act", code: 125, calls: "initialize;tools/call;", reply: expect.stringContaining("outcome is unknown") });
+  expect(malformed).toMatchObject({ code: 125, calls: "initialize;tools/call;", reply: expect.stringContaining("outcome is unknown") });
+}, 15000);
+
+test.skipIf(!ps && !psMain)("Windows CLI fallback stops an overrunning call and refuses the next one", async () => {
+  const child = "[IO.File]::AppendAllText($env:FLEET_CU_CLI_FIXTURE,'sent;'); [void]([Threading.ManualResetEvent]::new($false).WaitOne())";
+  const cmd = `-NoProfile -NonInteractive -EncodedCommand ${Buffer.from(child, "utf16le").toString("base64")}`;
+  const program = [
+    "$ErrorActionPreference='Stop'",
+    '$env:FLEET_CU_CLI_FIXTURE = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())',
+    "try {",
+    cuWinSession(1500).replace("$psi.Arguments = $tool", `$psi.Arguments = '${cmd}'`)
+      .replace(/^Start-FleetCua$/m, "$script:fcuCli = $true; $fcd=(Get-Process -Id $PID).Path"),
+    "$one = Invoke-FleetCua 'press_key' '{}'; $oneCode = $LASTEXITCODE",
+    "$two = Invoke-FleetCua 'press_key' '{}'; $twoCode = $LASTEXITCODE",
+    "@{first=$one; firstCode=$oneCode; second=$two; secondCode=$twoCode; calls=[IO.File]::ReadAllText($env:FLEET_CU_CLI_FIXTURE)} | ConvertTo-Json -Compress",
+    "} finally { Remove-Item -LiteralPath $env:FLEET_CU_CLI_FIXTURE -Force -ErrorAction SilentlyContinue }",
+  ].join("\n");
+  const r = await runPs(program);
+  expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 0, stderr: "" });
+  expect(JSON.parse(r.stdout)).toMatchObject({ firstCode: 124, secondCode: 123, calls: "sent;",
+    first: expect.stringContaining("outcome is unknown"), second: expect.stringContaining("was not sent") });
+}, 12000);
 
 describe("elements", () => {
   test("structured elements parse with tokens and a window-local center", async () => {

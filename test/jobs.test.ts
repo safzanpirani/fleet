@@ -31,6 +31,12 @@ describe("resolveJobRef", () => {
     expect(id).toBe("abc123-xy");
   });
 
+  test("a Daytona job address percent-encodes its host and resolves back to it", () => {
+    const { host, id } = resolveJobRef(cfg, parseRows("dt:sandbox-123", "abc123-xy\texited\t0\t-\t-\tx")[0]!.address);
+    expect(host).toMatchObject({ name: "dt:sandbox-123", transport: "daytona" });
+    expect(id).toBe("abc123-xy");
+  });
+
   test("label-prefixed id (contains hyphens) round-trips", () =>
     expect(resolveJobRef(cfg, "web:my-train-mr0g-rzgy").id).toBe("my-train-mr0g-rzgy"));
 
@@ -56,7 +62,7 @@ describe("parseRows", () => {
   test("parses a well-formed row", () => {
     const [r] = parseRows("web", "id1\trunning\t-\t4242\t1700000000\techo hi");
     expect(r).toEqual({
-      host: "web", id: "id1", status: "running",
+      host: "web", id: "id1", address: "fleet://web/job/id1", status: "running",
       code: null, pid: 4242, started: 1700000000, cmd: "echo hi",
     });
   });
@@ -560,7 +566,7 @@ describe("detached job lifecycle", () => {
     const result = await waitJob(cfg, "web:race", undefined, { intervalMs: 1 }, {
       exec: async () => ({ host: "web", ok: true, code: 0, stdout: outputs.shift()!, stderr: "" }),
     });
-    expect(result).toMatchObject({ outcome: "exited", code: 7 });
+    expect(result).toMatchObject({ outcome: "exited", code: 7, address: "fleet://web/job/race" });
   });
 
   test("wait validates timing and does not retry permanent poll failures", async () => {

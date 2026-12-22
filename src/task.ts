@@ -55,7 +55,9 @@ import {
   type CuElement, type CuElementLocator, type CuElements, type CuTarget,
 } from "./core.ts";
 import { androidAct, androidElementsOf, androidPick, type AndroidAction, type AndroidElement, type AndroidLocator } from "./android.ts";
-import { loadJevKey, type JevKey } from "./focus.ts";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 // ── the subtask contract ─────────────────────────────────────────────────────
 
@@ -702,8 +704,25 @@ export function jevTransport(key: JevKey, deps: { fetch?: typeof fetch; sleep?: 
   };
 }
 
-/** The TypeSafe key for task runs: focus's key, with a longer default timeout,
- *  since one task question set is far larger than a focus shard. */
+export interface JevKey { apiKey: string; model: string; endpoint: string; timeoutMs: number }
+
+/** TYPESAFE_API_KEY, else the `apiKey` in the JSON file FLEET_JEV_CONFIG names. */
+export function loadJevKey(env: NodeJS.ProcessEnv = process.env): JevKey | undefined {
+  let file: Record<string, unknown> = {};
+  const path = env.FLEET_JEV_CONFIG?.trim();
+  if (path) try { file = JSON.parse(readFileSync(path, "utf8")); } catch { /* no file config */ }
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const apiKey = str(env.TYPESAFE_API_KEY) ?? str(file.apiKey);
+  if (!apiKey) return undefined;
+  return {
+    apiKey,
+    model: str(env.FLEET_JEV_MODEL) ?? str(file.model) ?? "jev-latest",
+    endpoint: str(env.FLEET_JEV_ENDPOINT) ?? str(file.endpoint) ?? "https://api.typesafe.ai/v1/systemone",
+    timeoutMs: Number(env.FLEET_JEV_TIMEOUT_MS) || 15_000,
+  };
+}
+
+/** The TypeSafe key for task runs, with a longer default timeout, since one task question set is large. */
 export function loadTaskKey(env: NodeJS.ProcessEnv = process.env): JevKey | undefined {
   const key = loadJevKey(env);
   return key && !env.FLEET_JEV_TIMEOUT_MS ? { ...key, timeoutMs: 25_000 } : key;
@@ -916,23 +935,20 @@ export function desktopOps(e: CuElement): TaskOp[] {
   return ops;
 }
 
-/** How fleet addresses an element again when the input is sent: role, label and
- *  its position among same-labelled controls, resolved by the same picker the
- *  input verbs use. Windows tokens survive between reads, so an unlabelled
- *  control there goes by token; elsewhere an unlabelled one is read-only. */
-export function desktopLocator(elements: CuElement[], e: CuElement, os: Host["os"]): CuElementLocator | undefined {
+/** Re-resolve by role, label and position among same-labelled controls. An
+ *  unnamed control has no stable address: its snapshot token may not survive
+ *  the capture before input. */
+function desktopLocator(elements: CuElement[], e: CuElement): CuElementLocator | undefined {
   const label = e.label.trim();
+  if (!label) return undefined;
   // cuPickElement lowercases the role before stripping AX, so pass it bare.
   const role = e.role.replace(/^AX(?=[A-Z])/, "");
-  if (label) {
-    for (let nth = 1; nth <= elements.length; nth++) {
-      let hit: CuElement;
-      try { hit = cuPickElement(elements, { label, role, nth }); } catch { break; }
-      if (hit.index === e.index) return { label, role, nth };
-    }
-    return undefined;
+  for (let nth = 1; nth <= elements.length; nth++) {
+    let hit: CuElement;
+    try { hit = cuPickElement(elements, { label, role, nth }); } catch { break; }
+    if (hit.index === e.index) return { label, role, nth };
   }
-  return os === "windows" && e.token ? { token: e.token } : undefined;
+  return undefined;
 }
 
 export interface DesktopRef { element: CuElement; locator?: CuElementLocator }
@@ -943,7 +959,7 @@ export function desktopView(els: CuElements, os: Host["os"]): { view: TaskView; 
   const elements = els.elements.map((e): TaskElement => {
     const id = `e${e.index}`;
     let ops = desktopOps(e);
-    const locator = ops.length ? desktopLocator(els.elements, e, os) : undefined;
+    const locator = ops.length ? desktopLocator(els.elements, e) : undefined;
     if (!locator) ops = [];
     refs.set(id, { element: e, locator });
     const role = normRole(e.role);

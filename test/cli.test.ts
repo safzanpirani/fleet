@@ -262,7 +262,7 @@ describe("machine-readable CLI output", () => {
       const marker = join(root, "ssh-called");
       executable(join(bin, "ssh"), `#!/bin/sh\ntouch '${marker}'\nexit 99\n`);
       for (const args of [["--help"], ["exec", "--help"], ["spawn", "--help"], ["jobs", "--help"],
-        ["jobs", "wait", "--help"], ["tools", "sync", "--help"], ["help", "jobs", "tail"]]) {
+        ["jobs", "wait", "--help"], ["tools", "sync", "--help"], ["help", "jobs", "tail"], ["help", "cu", "batch"]]) {
         const r = await runCli(args, join(root, "absent-config"), bin);
         expect(r.code, r.stderr).toBe(0);
         expect(r.stdout).toContain("fleet");
@@ -281,6 +281,14 @@ describe("machine-readable CLI output", () => {
       expect(painted).toContain("\x1b[");
       expect(strip(painted)).toBe(plain);
     }
+  });
+
+  test("checked batch help gives one example of each step", () => {
+    const text = helpText(["help", "cu", "batch"]);
+    expect(text).toContain('"element":{"label":"Save"');
+    expect(text).toContain('"tool":"verify_state"');
+    expect(text).toContain("Only satisfied checks advance");
+    expect(helpText(["help", "cu"])).toContain("On Windows, use --label instead of a saved element token");
   });
 
   test("help overview lists every command once under a heading", () => {
@@ -320,6 +328,49 @@ describe("machine-readable CLI output", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  test("--help or -h after a command's own arguments prints that command's help without config or SSH", async () => {
+    const { root, bin } = fixture();
+    try {
+      const marker = join(root, "ssh-called");
+      executable(join(bin, "ssh"), `#!/bin/sh\ntouch '${marker}'\nexit 99\n`);
+      const shotHelp = await runCli(["help", "shot"], join(root, "absent-config"), bin);
+      expect(shotHelp.code, shotHelp.stderr).toBe(0);
+      for (const args of [["shot", "--help"], ["shot", "main", "--help"], ["shot", "main", "-h"],
+        ["shot", "main", "--json", "--help"], ["screenshot", "main", "--out", "x.png", "--help"]]) {
+        const r = await runCli(args, join(root, "absent-config"), bin);
+        expect(r, args.join(" ")).toEqual(shotHelp);
+      }
+      const batch = await runCli(["cu", "main", "batch", "win", "--help"], join(root, "absent-config"), bin);
+      expect(batch).toEqual(await runCli(["help", "cu", "batch"], join(root, "absent-config"), bin));
+      expect(await Bun.file(marker).exists()).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("leading option values are not selectors or cu verbs", () => {
+    for (const args of [["exec", "--script", "s.sh", "--interp", "bash", "--help"], ["exec", "--script", "-", "-h"],
+      ["exec", "--proxy", "local", "--timeout", "10", "--help"], ["spawn", "--label", "build", "--cwd", "/tmp", "-h"],
+      ["watch", "-n", "2", "--until", "done", "--help"], ["edit", "h:/f", "--old", "--new", "--help"],
+      ["cu", "main", "click", "--label", "batch", "--help"], ["cu", "main", "type", "win", "batch", "--help"],
+      ["cu", "--out", "batch", "main", "windows", "--help"], ["cu", "batch", "windows", "--help"]]) {
+      expect(helpText(args), args.join(" ")).toBe(helpText(["help", args[0]!]));
+    }
+    for (const args of [["cu", "batch", "--help"], ["computer", "--proxy", "local", "main", "--out", "x.png", "batch", "-h"]]) {
+      expect(helpText(args), args.join(" ")).toBe(helpText(["help", "cu", "batch"]));
+    }
+  });
+
+  test("help flags inside a payload or an option value are not help requests", () => {
+    expect(helpText(["exec", "--json", "--help"])).toBe(helpText(["help", "exec"]));
+    for (const args of [["exec", "main", "--", "foo", "--help"], ["exec", "main", "foo", "-h"], ["spawn", "main", "foo", "--help"],
+      ["exec", "--script", "s.sh", "--json", "main", "-h"], ["exec", "--script=-", "main", "--help"],
+      ["watch", "-n", "2", "main", "foo", "--help"], ["spawn", "--label=build", "main", "--help"],
+      ["shot", "main", "--", "--help"], ["shot", "main", "--out", "-h"], ["exec", "--script", "-h", "main"],
+      ["edit", "h:/f", "--old", "--help", "--new", "x"], ["edit", "h:/f", "--old", "-h", "--new", "--help"],
+      ["write", "h:/f", "--content", "--help"], ["unknown", "--help"], ["__proxy-connect", "--help"]]) {
+      expect(helpText(args), args.join(" ")).toBeUndefined();
+    }
+  });
+
   test("raw command and script failures pass the remote status and expose stderr without contaminating stdout", async () => {
     const { root, bin, config } = fixture();
     try {
@@ -348,6 +399,149 @@ describe("machine-readable CLI output", () => {
         expect(tail.code, tail.stderr).toBe(0);
         expect(JSON.parse(tail.stdout)).toEqual({ host: "local", output: "last line\n" });
       }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("jobs log --tail N reads only the last N lines; plain log reads the whole spool", async () => {
+    const { root, bin, config } = fixture();
+    try {
+      const sent = join(root, "script");
+      executable(join(bin, "ssh"), `#!/bin/sh\ncat >'${sent}'\nprintf 'last line\\n'\n`);
+      for (const flag of ["--tail", "-n", "--lines"]) {
+        const r = await runCli(["jobs", "log", "local:sample", flag, "2", "--json"], config, bin);
+        expect(r.code, r.stderr).toBe(0);
+        expect(JSON.parse(r.stdout)).toEqual({ host: "local", output: "last line\n" });
+        expect(readFileSync(sent, "utf8")).toContain(`tail -n 2 "$d/out"`);
+      }
+      const whole = await runCli(["job", "log", "local:sample"], config, bin);
+      expect(whole.code, whole.stderr).toBe(0);
+      expect(readFileSync(sent, "utf8")).toContain(`cat "$d/out"`);
+      const bad = await runCli(["jobs", "log", "local:sample", "--tail", "0"], config, bin);
+      expect(bad.code).toBe(1);
+      expect(bad.stderr).toContain("-n needs an integer");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("run with a host first points at exec and never contacts the host", async () => {
+    const { root, bin, config } = fixture();
+    try {
+      const marker = join(root, "ssh-called");
+      executable(join(bin, "ssh"), `#!/bin/sh\ntouch '${marker}'\nexit 99\n`);
+      const cases: [string[], string][] = [
+        [["run", "local", "tasklist", "/v"], "fleet exec local -- tasklist /v"],
+        [["run", "local", "ls", "-la"], "fleet exec local -- ls -la"],
+        [["run", "local"], "fleet exec local -- <cmd…>"],
+        [["run", "local", "./job.sh"], "fleet exec --script ./job.sh local"],
+      ];
+      for (const [args, hint] of cases) {
+        const r = await runCli(args, config, bin);
+        expect(r.code, args.join(" ")).toBe(1);
+        expect(r.stdout).toBe("");
+        expect(r.stderr).toContain("'local' is a host");
+        expect(r.stderr).toContain(hint);
+        if (!hint.includes("--script")) expect(r.stderr, args.join(" ")).not.toContain("--script");
+      }
+      const unknown = await runCli(["run", "nightly"], config, bin);
+      expect(unknown.stderr).toContain("unknown recipe 'nightly'");
+      expect(unknown.stderr).not.toContain("is a host");
+      expect(await Bun.file(marker).exists()).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("ps accepts -i and --ignore-case because FILTER already ignores case", async () => {
+    const { root, bin, config } = fixture();
+    try {
+      executable(join(bin, "ssh"), "#!/bin/sh\ncat >/dev/null\nexit 1\n");
+      for (const flag of ["-i", "--ignore-case"]) {
+        const r = await runCli(["ps", "local", flag, "crack", "--json"], config, bin);
+        expect(r.stderr).not.toContain("unknown option");
+        expect(JSON.parse(r.stdout)[0]).toMatchObject({ host: "local", ok: false });
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("ps truncates long command lines by default and shows full command lines with --full and --cmdline", async () => {
+    const { root, bin, config } = fixture();
+    try {
+      const longCmd = "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + "A".repeat(80) + "_UNIQUE_TAIL_MARKER";
+      const out = [
+        "__FLEET_PS__chain| 999",
+        "__FLEET_PS__ps",
+        "  4242     1  1.5  4096    05:00 alice    powershell",
+        "__FLEET_PS__args",
+        `  4242 ${longCmd}`,
+        "__FLEET_PS__end",
+      ].join("\n");
+      executable(join(bin, "ssh"), `#!/bin/sh\ncat >/dev/null\nprintf '%s\n' '${out}'\n`);
+
+      const def = await runCli(["ps", "local", "powershell"], config, bin);
+      expect(def.code, def.stderr).toBe(0);
+      expect(def.stdout).toContain(longCmd.slice(0, 90));
+      expect(def.stdout).not.toContain("_UNIQUE_TAIL_MARKER");
+
+      for (const flag of ["--full", "--cmdline"]) {
+        const full = await runCli(["ps", "local", "powershell", flag], config, bin);
+        expect(full.code, full.stderr).toBe(0);
+        expect(full.stdout).toContain(longCmd);
+      }
+
+      const psHelp = helpText(["help", "ps"], false)!;
+      expect(psHelp).toContain("--full");
+      expect(psHelp).toContain("--cmdline");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("read --raw prints exact unnumbered bytes, respects --lines, and rejects --json", async () => {
+    const { root, bin, config } = fixture();
+    try {
+      executable(join(bin, "ssh"), "#!/bin/sh\nexec /bin/bash -s\n");
+      const crlfPath = join(root, "launcher.ps1");
+      const crlfBody = "alpha\r\nbeta\r\ngamma";
+      writeFileSync(crlfPath, crlfBody);
+
+      const numbered = await runCli(["read", `local:${crlfPath}`], config, bin);
+      expect(numbered.code, numbered.stderr).toBe(0);
+      expect(numbered.stdout).toContain("anchor ");
+      expect(numbered.stdout).toContain("1\talpha\n2\tbeta\n3\tgamma");
+
+      const raw = await runCli(["read", "--raw", `local:${crlfPath}`], config, bin);
+      expect(raw.code, raw.stderr).toBe(0);
+      expect(raw.stdout).toBe(crlfBody);
+
+      const slice = await runCli(["read", `local:${crlfPath}`, "--raw", "--lines", "2-3"], config, bin);
+      expect(slice.code, slice.stderr).toBe(0);
+      expect(slice.stdout).toBe("beta\r\ngamma");
+
+      const openSlice = await runCli(["read", "--raw", "--lines", "2-", `local:${crlfPath}`], config, bin);
+      expect(openSlice.code, openSlice.stderr).toBe(0);
+      expect(openSlice.stdout).toBe("beta\r\ngamma");
+
+      const single = await runCli(["read", "--raw", "--lines", "1", `local:${crlfPath}`], config, bin);
+      expect(single.code, single.stderr).toBe(0);
+      expect(single.stdout).toBe("alpha\r\n");
+
+      const emptyPath = join(root, "empty.txt");
+      writeFileSync(emptyPath, "");
+      const empty = await runCli(["read", "--raw", `local:${emptyPath}`], config, bin);
+      expect(empty.code, empty.stderr).toBe(0);
+      expect(empty.stdout).toBe("");
+
+      const longPath = join(root, "long.txt");
+      const longBody = Buffer.from("\uFEFF" + "multibyte 🌏 with mixed endings\r\nbare LF\n".repeat(2500));
+      writeFileSync(longPath, longBody);
+      const longRaw = Bun.spawnSync(["bash", "-o", "pipefail", "-c", 'bun "$1" read --raw "$2" | cat', "fleet-test", cli, `local:${longPath}`], {
+        env: { ...process.env, FLEET_CONFIG: config, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`, FORCE_COLOR: "1" },
+        timeout: RUN_CLI_DEADLINE_MS,
+      });
+      expect(longRaw.exitCode, longRaw.stderr.toString()).toBe(0);
+      expect(longRaw.stdout.equals(longBody)).toBe(true);
+
+      const clash = await runCli(["read", "--raw", "--json", `local:${crlfPath}`], config, bin);
+      expect(clash.code).toBe(1);
+      expect(JSON.parse(clash.stdout)).toEqual({ ok: false, error: "choose either --raw or --json" });
+
+      const readHelp = helpText(["help", "read"], false)!;
+      expect(readHelp).toContain("--raw");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -1056,6 +1250,35 @@ test("jobs tail validates filters before routing and emits one JSON value", asyn
       const r = await runCli(["jobs", "tail", "unknown:sample", ...args], config, bin);
       expect(r.code).toBe(1);
       expect(r.stderr).not.toContain("unknown host");
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a job address printed by jobs list opens the same job in jobs log; a malformed one is refused", async () => {
+  const { root, bin, config } = fixture();
+  try {
+    const home = join(root, "home");
+    const spool = join(home, ".fleet", "jobs", "addr-job");
+    mkdirSync(spool, { recursive: true });
+    writeFileSync(join(spool, "cmd"), "echo fixture");
+    writeFileSync(join(spool, "out"), "fixture output\n");
+    writeFileSync(join(spool, "exit"), "0\n");
+    executable(join(bin, "ssh"), `#!/bin/sh\nHOME='${home}' exec bash\n`);
+    const list = await runCli(["jobs", "list", "local", "--json"], config, bin);
+    expect(list.code, list.stderr).toBe(0);
+    const [row] = JSON.parse(list.stdout);
+    expect(row).toMatchObject({ host: "local", id: "addr-job", address: "fleet://local/job/addr-job" });
+    const text = await runCli(["jobs", "list", "local"], config, bin);
+    expect(text.stdout).toContain(row.address);
+    const byAddress = await runCli(["jobs", "log", row.address, "--json"], config, bin);
+    const byRef = await runCli(["jobs", "log", "local:addr-job", "--json"], config, bin);
+    expect(byAddress.code, byAddress.stderr).toBe(0);
+    expect(JSON.parse(byAddress.stdout)).toEqual(JSON.parse(byRef.stdout));
+    expect(JSON.parse(byAddress.stdout).output).toBe("fixture output\n");
+    for (const bad of ["fleet://local/jobs/addr-job", "fleet://local/job/Addr", "fleet:///job/addr-job", "fleet://local/job/addr-job#x"]) {
+      const r = await runCli(["jobs", "log", bad], config, bin);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain("usage: fleet://<host>/job/<id>");
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

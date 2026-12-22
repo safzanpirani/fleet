@@ -341,11 +341,12 @@ export function isCompiledBinary(execPath = process.execPath, main = Bun.main ??
   return EMBEDDED_PREFIXES.some((p) => main.startsWith(p));
 }
 /** How to re-invoke this same fleet as a child process. A compiled binary is
- *  self-contained; from source we need `bun <entry>`. Getting this wrong emits a
- *  ProxyCommand with a phantom argument, and every proxied host then reads as a
- *  timeout — the failure looks like a dead box, not a bad argv. */
+ *  self-contained; from source we need `bun src/cli.ts`. The entry is always
+ *  cli.ts, never `Bun.main`: under mcp.ts or http.ts, `Bun.main` is the server,
+ *  which ignores `__proxy-connect` and serves stdio forever, so every proxied
+ *  host hangs. Getting this wrong looks like a dead box, not a bad argv. */
 export function fleetReinvocation(): string[] {
-  return isCompiledBinary() ? [process.execPath] : [process.execPath, Bun.main];
+  return isCompiledBinary() ? [process.execPath] : [process.execPath, join(import.meta.dir, "cli.ts")];
 }
 /** POSIX-sh single-quoting — ssh hands ProxyCommand to /bin/sh, and paths with
  *  spaces are ordinary on macOS. */

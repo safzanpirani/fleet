@@ -115,6 +115,7 @@ function Test-FleetJobProcess([int]$ProcessId, [string]$Runner) {
 export interface JobRow {
   host: string;
   id: string;
+  address: string;            // fleet://<host>/job/<id>
   status: "starting" | "running" | "exited" | "dead";
   code: number | null;        // exit code when status === "exited"
   pid: number | null;
@@ -125,18 +126,36 @@ export interface SpawnResult {
   host: string;
   ok: boolean;
   id: string | null;
+  address: string | null;     // fleet://<host>/job/<id>, also for an unconfirmed launch
   pid: number | null;
   error?: string;
 }
 
 // ── address parsing ───────────────────────────────────────────────────────────
-/** Accept either `host id`, or a collapsed `host:id` in the host slot. Returns a
- *  single resolved Host + the id. Single-host only — addressed verbs (log/tail/
- *  kill/wait) act on exactly one job. */
+/** A job's address: `fleet://<host>/job/<id>`. The host is percent-encoded
+ *  (a Daytona host is `dt:<sandbox>`); ids are already [a-z0-9-]. */
+export function jobAddress(host: string, id: string): string {
+  return `fleet://${encodeURIComponent(host)}/job/${id}`;
+}
+const JOB_ADDRESS_RE = /^fleet:\/\/([^/?#]+)\/job\/([a-z0-9-]+)$/;
+function parseJobAddress(address: string): { host: string; id: string } {
+  const m = JOB_ADDRESS_RE.exec(address);
+  let host = "";
+  try { host = m ? decodeURIComponent(m[1]!) : ""; } catch { /* bad percent-encoding */ }
+  if (!m || !host) throw new Error(`usage: fleet://<host>/job/<id> (got '${address}')`);
+  return { host, id: m[2]! };
+}
+
+/** Accept `host id`, a collapsed `host:id` in the host slot, or a job address
+ *  `fleet://<host>/job/<id>`. Returns a single resolved Host + the id.
+ *  Single-host only — addressed verbs (log/tail/kill/wait) act on exactly one job. */
 export function resolveJobRef(cfg: FleetConfig, a: string, b?: string): { host: Host; id: string } {
   let hostSel = a, id = b;
-  if (!id && a.includes(":")) { const i = a.lastIndexOf(":"); hostSel = a.slice(0, i); id = a.slice(i + 1); }
-  if (!id) throw new Error("usage: <host> <id>  (or  <host:id>)");
+  if (a.startsWith("fleet://")) {
+    if (b !== undefined) throw new Error("usage: a job address takes no separate id: fleet://<host>/job/<id>");
+    ({ host: hostSel, id } = parseJobAddress(a));
+  } else if (!id && a.includes(":")) { const i = a.lastIndexOf(":"); hostSel = a.slice(0, i); id = a.slice(i + 1); }
+  if (!id) throw new Error("usage: <host> <id>  (or  <host:id>, or  fleet://<host>/job/<id>)");
   assertId(id);
   const hosts = resolveHosts(cfg, hostSel);
   if (hosts.length !== 1) throw new Error(`'${hostSel}' must resolve to exactly one host (got ${hosts.length})`);
@@ -293,15 +312,15 @@ export async function spawnJob(
     try {
       const r = await run(h, script, shellFor(h), opts.fresh ? { fresh: true } : undefined);
       const m = r.stdout.match(/^OK ([a-z0-9-]+) ([1-9]\d*)\r?$/m);
-      if (r.ok && m && m[1] === id) return { host: h.name, ok: true, id, pid: Number(m[2]) };
+      if (r.ok && m && m[1] === id) return { host: h.name, ok: true, id, address: jobAddress(h.name, id), pid: Number(m[2]) };
       detail = r.stderr || (r.stdout.includes("ERR no pid")
         ? "Windows runner did not record a PID; check interactive login and task status" : "");
     } catch { /* the reply is unknown; the spool decides below */ }
     // A lost reply does not mean a failed launch. The runner records its PID
     // first, so a PID in the spool proves the job started.
     const pid = await recordedPid(run, h, id);
-    if (pid) return { host: h.name, ok: true, id, pid };
-    return { host: h.name, ok: false, id, pid: null, error: "launch unconfirmed; inspect this job before retrying" + (detail ? `: ${detail}` : "") };
+    if (pid) return { host: h.name, ok: true, id, address: jobAddress(h.name, id), pid };
+    return { host: h.name, ok: false, id, address: jobAddress(h.name, id), pid: null, error: "launch unconfirmed; inspect this job before retrying" + (detail ? `: ${detail}` : "") };
   });
 }
 
@@ -374,7 +393,7 @@ export function parseRows(host: string, stdout: string): JobRow[] {
       return Number.isFinite(n) ? n : null;
     };
     return {
-      host, id: id ?? "?",
+      host, id: id ?? "?", address: jobAddress(host, id ?? "?"),
       status: STATUSES.has(st as JobRow["status"]) ? (st as JobRow["status"]) : "dead",
       code: num(code),
       pid: num(pid),
@@ -655,7 +674,7 @@ export interface WaitOpts {
   onTick?: (state: string, elapsedMs: number) => void;
 }
 export interface JobWaitResult {
-  host: string; id: string;
+  host: string; id: string; address: string;
   outcome: "exited" | "matched" | "timeout" | "dead" | "launch-unconfirmed";
   code: number | null;
   elapsedMs: number;
@@ -719,6 +738,7 @@ export async function waitJob(
   dependencies: { exec?: typeof exec; now?: () => number; sleep?: (ms: number) => Promise<unknown> } = {},
 ): Promise<JobWaitResult> {
   const { host, id } = resolveJobRef(cfg, a, b);
+  const address = jobAddress(host.name, id);
   const timeoutMs = opts.timeoutMs ?? 0;       // 0 = wait forever
   const intervalMs = opts.intervalMs ?? 3000;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error("timeoutMs must be a finite nonnegative number");
@@ -736,13 +756,13 @@ export async function waitJob(
   for (;;) {
     const beforePoll = now() - start;
     if (timeoutMs && beforePoll >= timeoutMs)
-      return { host: host.name, id, outcome: "timeout", code: null, elapsedMs: beforePoll };
+      return { host: host.name, id, address, outcome: "timeout", code: null, elapsedMs: beforePoll };
     const remaining = timeoutMs ? Math.max(1, timeoutMs - beforePoll) : undefined;
     const r = await inspect(host, poll, shellFor(host), { timeoutMs: remaining });
     const elapsed = now() - start;
     if (!r.ok) {
       if (r.code === 124 && timeoutMs)
-        return { host: host.name, id, outcome: "timeout", code: null, elapsedMs: elapsed };
+        return { host: host.name, id, address, outcome: "timeout", code: null, elapsedMs: elapsed };
       inspectionFailures++;
       deadPolls = 0;
       startupPolls = 0;
@@ -763,9 +783,9 @@ export async function waitJob(
         missingPolls = 0;
         const exit = r.stdout.match(/^EXIT:(-?\d+)\r?$/m);
         if (opts.until && /^MATCH$/m.test(r.stdout))
-          return { host: host.name, id, outcome: "matched", code: exit ? Number(exit[1]) : null, elapsedMs: elapsed };
+          return { host: host.name, id, address, outcome: "matched", code: exit ? Number(exit[1]) : null, elapsedMs: elapsed };
         if (exit)
-          return { host: host.name, id, outcome: "exited", code: Number(exit[1]), elapsedMs: elapsed };
+          return { host: host.name, id, address, outcome: "exited", code: Number(exit[1]), elapsedMs: elapsed };
         const starting = r.stdout.match(/^STARTING:(\d*)\r?$/m);
         if (starting) {
           const ageMs = Number(starting[1]) * 1000;
@@ -774,7 +794,7 @@ export async function waitJob(
           deadPolls = 0;
           if (startupPolls >= 3)
             return {
-              host: host.name, id, outcome: "launch-unconfirmed", code: null, elapsedMs: elapsed,
+              host: host.name, id, address, outcome: "launch-unconfirmed", code: null, elapsedMs: elapsed,
               detail: "launch never recorded a PID; the scheduler might still start it. Inspect this job before taking further action.",
             };
           opts.onTick?.("starting; launch has not recorded a PID", elapsed);
@@ -783,13 +803,13 @@ export async function waitJob(
           startupPolls = 0;
           deadPolls = /^DEAD\r?$/m.test(r.stdout) ? deadPolls + 1 : 0;
           if (deadPolls >= 3)
-            return { host: host.name, id, outcome: "dead", code: null, elapsedMs: elapsed };
+            return { host: host.name, id, address, outcome: "dead", code: null, elapsedMs: elapsed };
           opts.onTick?.(opts.until ? "waiting for match/exit" : "running", elapsed);
         }
       }
     }
     if (timeoutMs && elapsed >= timeoutMs)
-      return { host: host.name, id, outcome: "timeout", code: null, elapsedMs: elapsed };
+      return { host: host.name, id, address, outcome: "timeout", code: null, elapsedMs: elapsed };
     const sleepMs = timeoutMs ? Math.min(intervalMs, Math.max(0, timeoutMs - elapsed)) : intervalMs;
     if (sleepMs > 0) await sleep(sleepMs);
   }

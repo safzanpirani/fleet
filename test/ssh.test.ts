@@ -36,19 +36,24 @@ describe("buildArgs — linux (bash over stdin)", () => {
     expect(args.slice(-2)).toEqual(["bash", "-ls"]);
   });
 
-  // FLEET_NO_SSH_MUX is read once at module load, so verify via a subprocess.
+  test("fresh exec disables mux but keeps configured forwards", () => {
+    const { args } = buildArgs(linux, "true", "bash", "powershell", undefined, true);
+    expect(args).toContain("ControlPath=none");
+    expect(args).not.toContain("ClearAllForwardings=yes");
+  });
+
   test("FLEET_NO_SSH_MUX=1 disables multiplexing", async () => {
     const snippet = `
       import { buildArgs } from "${import.meta.dir}/../src/ssh.ts";
       const { args } = buildArgs({ name: "h", ssh: "h", os: "linux" }, "true", "bash");
-      console.log(args.includes("ControlMaster=auto") ? "MUX" : "NOMUX");
+      console.log(JSON.stringify(args.filter(a => a.startsWith("Control"))));
     `;
     const proc = Bun.spawn(["bun", "-e", snippet], {
       env: { ...process.env, FLEET_NO_SSH_MUX: "1" }, stdout: "pipe", stderr: "pipe",
     });
     const out = (await new Response(proc.stdout).text()).trim();
     await proc.exited;
-    expect(out).toBe("NOMUX");
+    expect(JSON.parse(out)).toEqual(["ControlMaster=no", "ControlPath=none"]);
   });
 
   test("--cwd prepends a fail-fast cd, still only via stdin", () => {
@@ -292,6 +297,22 @@ test("streamed commands retain their arguments through the remote shell", async 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("Windows streamed commands bypass multiplexing for the encoded argv", async () => {
+  const completed = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
+  await completed.exited;
+  const spawn = spyOn(Bun, "spawn").mockReturnValue(completed);
+  const script = `#${"x".repeat(8_000)}\nWrite-Output ok`;
+  try {
+    expect(await execStream(win, script)).toBe(0);
+    const argv = spawn.mock.calls[0]![0] as string[];
+    expect(argv).toContain("ControlMaster=no");
+    expect(argv).toContain("ControlPath=none");
+    expect(argv).not.toContain("ControlMaster=auto");
+    expect(argv).not.toContain("ClearAllForwardings=yes");
+    expect(decodeUtf16le(valAfter(argv, "-EncodedCommand"))).toBe(script);
+  } finally { spawn.mockRestore(); }
+});
+
 describe("stripClixml", () => {
   const { stripClixml } = require("../src/ssh.ts");
   const blob = `#< CLIXML
@@ -302,6 +323,16 @@ describe("stripClixml", () => {
     expect(out).toContain("<none>");
     expect(out).not.toContain("CLIXML");
     expect(out).not.toContain("Preparing modules");
+  });
+  test("decodes complete errors even if the last envelope is truncated", () => {
+    const progress = '#< CLIXML\r\n<Objs><S S="progress">loading</S></Objs>';
+    const truncated = '#< CLIXML\r\n<Objs><S S="Error">service access denied</S><Obj S="progress"';
+    expect(stripClixml(progress + truncated)).toBe("service access denied");
+  });
+  test("preserves SSH diagnostics after a truncated CLIXML envelope", () => {
+    const truncated = '#< CLIXML\r\n<Objs><S S="Error">service access denied</S><Obj S="progress"\r\n';
+    const ssh = 'ssh: connection reset by peer\r\nConnection closed by UNKNOWN port 65535\r\n';
+    expect(stripClixml(truncated + ssh)).toBe("service access denied\nssh: connection reset by peer\nConnection closed by UNKNOWN port 65535");
   });
   test("passes non-CLIXML stderr through untouched", () => {
     expect(stripClixml("plain error text")).toBe("plain error text");

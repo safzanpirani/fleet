@@ -38,6 +38,7 @@ fleet exec win-box "nvidia-smi"
 | `fleet jobs rm <host:id>` | Remove one finished or dead job's spool. Refuses a running job and one that has not recorded a PID yet. |
 | `fleet jobs prune [<sel>] [--all]` | Remove finished job spools (`--all` also drops dead ones; never touches running). |
 | `fleet cp [-r] [--resume] <local> <sel>:<remote>` | Copy a file to host(s), fanning out across a group. `fleet push` and `fleet pull` are aliases of `cp`. `--resume` copies with rsync `--partial`, so rerunning after a drop continues the partial file (POSIX hosts only). A single-host copy on a terminal shows a progress meter. |
+| `fleet read [--lines N-M] <sel>:<path>` / `fleet write [--anchor A] <sel>:<path> --content-file F` | Read a text file as numbered lines with an anchor, then change it with `edit --anchor A` or `write --anchor A`; both refuse when the file changed since the read. `write` without an anchor only creates. |
 | `fleet edit <sel>:<path> --old S --new S` | Edit a remote file in place, reject ambiguous matches, and print the diff. `--old`/`--new` are literal; `--escapes` turns `\n`, `\t` and `\\` in them into a newline, a tab and a backslash. `--old-file`/`--new-file <file or ->` read multi-line text from a file or stdin. `--edits <file or ->` applies a JSON array of `{"old","new","all"}` to one file: one read, one write, nothing written if any edit fails. In a file that is CRLF (or LF) throughout, newlines in `--old`/`--new` are converted to match it. A miss names its likely cause by line number. `--sudo` edits root-owned files as root (POSIX; passwordless sudo or the host's configured sudo password). |
 | `fleet diff [-U N] [--json] <A> <B>` | Unified diff of two text files, each `<sel>:<path>` on one host (any OS) or a local path: `fleet diff web:/etc/nginx/nginx.conf ./nginx.conf`, or two hosts against each other. Read-only. Exits 0 identical, 1 different, 2 error, like `diff(1)`. Refuses binary files and files over 4 MiB. `--json` gives `{identical, a, b, diff}`. |
 | `fleet watch [-n S] [--diff] [--until <regex> [--timeout S]] <host> [--] <cmd…>` | Rerun one command on one host every `-n` seconds (default 2, minimum 0.5) through the normal exec path, like `watch(1)`. On a terminal it redraws under a header with the host, command, interval, time and exit code; `--diff` highlights changed lines. Piped, each run follows a timestamp line. `--until` exits 0 once stdout or stderr matches (case-sensitive JavaScript regex matched locally; `^`/`$` anchor lines), and `--timeout` exits 1 without a match. Use it instead of a sleep loop: `fleet watch -n 5 --until '^active' --timeout 120 web -- systemctl is-active nginx`. |
@@ -246,7 +247,44 @@ checks keys strictly under that name and cannot reach the wrong OS.
   the other boots of the same OS are pinned. `fleet find <machine> --from <linux host>`
   finds a boot that came up on a new DHCP address, by the machine's `mac`.
 
-## Computer use (`fleet cu`)
+## Computer use: the `computer` tool
+
+Use this first for app windows on a Mac that runs machand or a Windows PC that runs winhand
+(`"cuBackend": "winhand"` in the config). One call names an app, sends every step you already
+know and returns what changed. The app stays in the background.
+
+If your harness has a `computer` tool, call it. Otherwise keep one mcpc session open; it holds the
+control numbers and the connection, and it is about ten times faster over SSH than separate
+`fleet cu` calls:
+
+```sh
+echo '{"mcpServers":{"fleet-cu":{"command":"fleet","args":["mcp","cu"]}}}' > /tmp/fleet-cu.json
+mcpc connect /tmp/fleet-cu.json:fleet-cu @cu     # npm install -g @apify/mcpc; reuse @cu afterwards
+mcpc @cu tools-call computer '{"host":"laptop"}'                               # what is open
+mcpc @cu tools-call computer '{"host":"laptop","app":"TextEdit","find":"font"}' # numbered controls
+mcpc @cu tools-call computer '{"host":"laptop","app":"TextEdit","actions":[{"do":"menu","text":"File > New"},{"do":"type","text":"Hello"},{"do":"key","text":"cmd+b"}]}'
+```
+
+- **Actions:** `click` `double_click` `right_click` (`on`) · `type` (`text`, `on`, `enter`) adds
+  text · `set` (`on`, `text`) replaces a field, picks a list option, moves a slider or sets a
+  checkbox to on or off · `key` (`"cmd+s"`) · `menu` (`"File > Export…"`, Mac) · `scroll`
+  (`direction`, `amount`) · `wait` (`text`, `gone`, `seconds`) · `open` (an app, file or URL) ·
+  `window` (`focus`, `minimize`, `maximize`, `restore`, `close`).
+- **`on`** is a control's number from the view, its exact name, or `[x,y]` in the last picture.
+  A number stays the same while the control exists.
+- **Send known steps together.** They stop at the first failure, and the reply says what was not
+  done. The reply also shows the changes, so do not look again after acting.
+- **"done" means the step was sent.** Check the changes. After a failure or an unknown outcome,
+  look before you repeat a step.
+- `"picture":true` adds an image. With mcpc, save it with `--json … | jq -r '.content[] |
+  select(.type=="image").data' | base64 -d > window.jpg`. mcpc exits 2 when the tool fails.
+- `window` with `focus` interrupts the person; use it only when a background step is refused.
+  Do not answer system permission or password prompts unless the user asked for it.
+- winhand hosts also have `fleet cu <host> daemon status|install|restart|remove` and the verbs
+  `windows`, `observe`, `click`, `set`, `type`, `key`, `wait` and `batch`. The `computer` tool is
+  newer there; fall back to these verbs if it misbehaves.
+
+## Computer use (`fleet cu`) with cua-driver
 
 `fleet cu <host> …` drives a host's desktop through cua-driver (trycua/cua), a
 self-contained binary that runs a `serve` daemon in the interactive session and exposes
@@ -292,11 +330,10 @@ also needs a real or virtual display.
     out the driver's ~5 s poll first.
   - `fleet cu win-box open explorer 'C:\Windows'`, `open notepad`, or `open https://bun.sh`
     (default browser) launches through `launch_app` and prints the window to address next.
-  - `fleet cu win-box elements "<title>" --task "open the Fonts folder"` hides the controls a
-    TypeSafe Jev judge is confident the task does not need: Explorer at `C:\Windows` went
-    from 295 rows to 18 with Fonts kept, in ~1.6 s. It needs `TYPESAFE_API_KEY` (or a JSON
-    file with `apiKey` named by `FLEET_JEV_CONFIG`), runs only past 30 rows, and fails open.
-    Each use is a paid Jev call.
+  - `fleet cu win-box elements "<title>" --task "open the Fonts folder"` hides the controls
+    Gemini Decision 2 is confident the task does not need: Explorer at `C:\Windows` went
+    from 295 rows to 18 with Fonts kept, in ~1.6 s. It needs `GEMINI_API_KEY`,
+    runs only past 30 rows, and fails open.
   - cua-driver's CLI exits 0 even when it refuses. Raw `fleet cu <host> <tool> <json>`
     exits 1 with `fleet: the driver reported …` when the reply is a refusal, `isError`, a
     failed delivery, or a lookup code such as `window_id_not_found`. A plain-text error
@@ -650,29 +687,34 @@ claude mcp add fleet -- bun run /path/to/fleet/src/mcp.ts
 ```
 
 Run standalone with `bun run mcp` (honours `FLEET_CONFIG`); smoke-test end-to-end with
-`bun run scripts/smoke.ts`. It registers eight tools:
+`bun run scripts/smoke.ts`. It registers thirteen tools:
 
 | Tool | CLI equivalent |
 |---|---|
 | `fleet_ls` | `fleet ls` |
 | `fleet_status` | `fleet status` |
 | `fleet_ps` | `fleet ps` |
+| `fleet_disk` | `fleet disk` |
+| `fleet_ports` | `fleet ports` |
 | `fleet_logs` | `fleet logs` |
 | `fleet_jobs` | `fleet jobs` |
 | `fleet_job_log` | `fleet jobs log` / `tail` |
+| `fleet_read` | `fleet read` (numbered text plus the anchor) |
+| `fleet_edit` | `fleet edit --anchor` (mutating) |
+| `fleet_write` | `fleet write` (mutating) |
 | `fleet_exec` | `fleet exec` (mutating) |
 | `fleet_screenshot` | `fleet shot` (mutating; returns the PNG as an image) |
 
 - Every other command is CLI only.
 - The CLI rules apply: pass `command` unescaped and write it in the target's shell.
-- The read tools carry `readOnlyHint`. The read-only kill switch hides `exec` and
-  `screenshot`. Host and group names are written into the tool descriptions.
+- The read tools carry `readOnlyHint`. The read-only kill switch hides `exec`,
+  `screenshot`, `edit` and `write`. Host and group names are written into the tool descriptions.
 
 **Remote endpoint:** fleet can also be deployed as a public HTTP MCP server (Streamable
 HTTP at `/mcp`; legacy `/sse` returns 410) for remote clients. It runs on one host as a service
 (`src/http.ts`, `buildServer` from `src/server.ts`) behind a reverse proxy / tunnel, and is
 **bearer-token gated** (`Authorization: Bearer <FLEET_MCP_TOKEN>`; the token lives only in
-the service env). `FLEET_MCP_READONLY=1` is the kill-switch (drops exec and screenshot).
+the service env). `FLEET_MCP_READONLY=1` is the kill-switch (drops the four mutating tools).
 The host it runs on is the SSH origin for the whole fleet. Build/run details are in
 `DEPLOY.md`; `fleet restart <host> fleet-mcp` bounces it.
 
