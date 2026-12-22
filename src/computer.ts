@@ -150,6 +150,8 @@ class StepError extends Error {
   /** `gone`: the step's window had closed, so nothing was sent. */
   constructor(message: string, readonly gone = false) { super(message); }
 }
+/** The title machand gives the stand-in for an app that has no window. */
+const NO_WINDOW = /\(no window\)$/;
 const windowGone = (r: HandReply) => r.error?.code === "not_found" && /this window|no window has/.test(r.error.message ?? "");
 
 /** Everything the tool remembers about one machine. */
@@ -208,9 +210,19 @@ export class Computer {
             done = `${await this.act(win, action)} in the new window ${next.hwnd} ${quote(next.title)}`;
           }
           // A command that opened a window, such as File > New, means the next steps for it.
-          if (i + 1 < actions.length && (action.enter || ["menu", "key", "click", "double_click", "right_click"].includes(action.do))) {
-            const now = await this.windows();
-            const next = await this.opened(windows, now, win!);
+          const following = actions[i + 1];
+          if (following && following.do !== "open" && (action.enter || ["menu", "key", "click", "double_click", "right_click"].includes(action.do))) {
+            const bare = this.hand.os === "mac" && !win!.width && !win!.height && NO_WINDOW.test(win!.title);
+            const until = bare ? performance.now() + 2_000 : 0;
+            let now = await this.windows();
+            let next = await this.opened(windows, now, win!);
+            // Count remote calls as well as sleeps against the wait for the app's first window.
+            while (!next && bare && performance.now() + 200 <= until) {
+              await Bun.sleep(200);
+              if (performance.now() >= until) break;
+              now = await this.windows();
+              next = await this.opened(windows, now, win!);
+            }
             windows = now;
             if (next) {
               done += `; next steps go to the new window ${next.hwnd} ${quote(next.title)}`;

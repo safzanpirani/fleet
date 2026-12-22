@@ -8,11 +8,14 @@ const WINDOW = { hwnd: 7, process_name: "Notes", title: "Shopping", pid: 1, is_f
 /** A daemon whose window text and open windows a test can change while an action runs. */
 function fake(first: string, onAct: (op: Op, state: { view: string; windows: Op[]; epoch: number }) => HandReply | void = () => {}) {
   const state = { view: first, windows: [WINDOW] as Op[], epoch: 0 };
+  const listings: Op[][] = [];
   const sent: Op[] = [];
   const computer = new Computer({ os: "mac", call: async (op) => {
     sent.push(op);
     switch (op.method) {
-      case "windows": return { ok: true, result: { windows: state.windows } };
+      case "windows":
+        state.windows = listings.shift() ?? state.windows;
+        return { ok: true, result: { windows: state.windows } };
       case "observe": {
         const win = state.windows.find((w) => w.hwnd === op.hwnd)!;
         if (win.closing) return { ok: false, error: { code: "not_found", message: "gone" } };
@@ -26,7 +29,7 @@ function fake(first: string, onAct: (op: Op, state: { view: string; windows: Op[
       default: return { ok: true, result: { satisfied: true } };
     }
   } });
-  return { state, computer, sent, acts: () => sent.filter((o) => o.method === "act") };
+  return { state, listings, computer, sent, acts: () => sent.filter((o) => o.method === "act") };
 }
 
 const VIEW = `#0 Window "Shopping"\n  #1 Button "Save" [invoke]\n  #2 CheckBox "Done" (off) [toggle]\n  #3 Edit "Title" = "Milk" [set_value]\n  #4 Button "Close" [invoke]`;
@@ -149,11 +152,21 @@ test("a step whose window gave way to a new one runs there once", async () => {
 
 test("an app that starts without a window gets one from its menu", async () => {
   const bare = { ...WINDOW, hwnd: 4294967297, title: "Notes (no window)", rect: { x: 0, y: 0, width: 0, height: 0 }, view: `#0 Application "Notes"` };
-  const f = fake(VIEW, (op, s) => { if (op.method === "menu") s.windows = [WINDOW]; });
-  f.state.windows = [bare];
+  const f = fake(VIEW);
+  f.listings.push([bare], [bare, { ...WINDOW, hwnd: 8, pid: 2 }], [WINDOW]);
   const r = await f.computer.run({ app: "Notes", actions: [{ do: "menu", text: "File > New" }, { do: "type", text: "hi" }] });
   expect(r.failed).toBe(false);
   expect(f.acts()[0]!.hwnd).toBe(7);
+});
+
+test("an independent open does not need to pick between windows the previous command opened", async () => {
+  const f = fake(VIEW, (op, s) => {
+    if (op.method === "menu") s.windows = [WINDOW, { ...WINDOW, hwnd: 8 }];
+  });
+  f.state.windows = [{ ...WINDOW, hwnd: 4294967297, title: "Notes (no window)", rect: { width: 0, height: 0 } }];
+  const r = await f.computer.run({ app: "Notes", actions: [{ do: "menu", text: "File > New" }, { do: "open", text: "Notes" }] });
+  expect(r.failed).toBe(false);
+  expect(r.text).toContain("2. done: opened Notes");
 });
 
 test("a third step stays in the second new window", async () => {
