@@ -385,9 +385,22 @@ the person at the machine keeps their front window and mouse.
   a number that stays the same while the control exists. `find` narrows the list, and
   `picture` adds an image.
 - The actions are `click`, `double_click`, `right_click`, `type`, `set`, `key`, `menu` (Mac),
-  `scroll`, `wait`, `open` and `window`. `on` names a control by number, by exact name, or by
-  `[x,y]` in the last picture.
-- Steps run in order and stop at the first failure. The reply says which steps were not done.
+  `scroll`, `wait`, `open`, `window`, `read`, `keep`, `expect` and `close`. `on` names a control
+  by number, by exact name, or by `[x,y]` in the last picture.
+- Steps run in order and stop at the first failure. The reply says which steps were not done. A
+  batch with a mistake in it, such as a missing text, sends nothing.
+- After the last step the tool waits for the app's first reaction and says when there was none.
+- A long window is folded: dialogs, the focused field and both ends of a list stay, and
+  `{"find":57}` opens the part with that number.
+- `keep` stores a control's value under a name, and `{name}` puts it into a later text, also in
+  another app: a step with `"app"` goes on in another window. `expect` stops the batch unless
+  something is so, and answers yes, no or unknown.
+- `read`, `keep` and `expect` refuse a field that may take a password. On a Mac that needs machand
+  0.1.2. On Windows they refuse every text field for now, because winhand does not say which
+  fields take one.
+- The reply ends with what the steps opened. `{"do":"close","text":"all"}` puts it away, and so do
+  the end of the session and the end of its process. Only what the session has certainly opened is
+  closed; the rest is named. `"text":"keep"` leaves everything open.
 - Leave `host` out for the Mac that fleet runs on. That needs no fleet config.
 
 **Agents with a shell get the best speed from [mcpc](https://github.com/apify/mcpc).** It
@@ -409,7 +422,7 @@ mcpc restart @cu                               # after you update fleet
 Agents that support MCP can register `fleet mcp cu` directly. For
 [omp](https://github.com/can1357/oh-my-pi), `omp/computer.ts` provides the same tool natively.
 
-Install [machand](https://github.com/safzanpirani/machand) on the Mac itself: its two macOS
+Install [machand](https://github.com/safzanpirani/machand) 0.1.2 or later on the Mac itself: its two macOS
 permissions need someone at the screen once. For Windows, build a winhand release, set
 `FLEET_WINHAND_DIST` to its `dist` folder (default `~/winhand/dist`), and run:
 

@@ -269,7 +269,17 @@ mcpc @cu tools-call computer '{"host":"laptop","app":"TextEdit","actions":[{"do"
   text · `set` (`on`, `text`) replaces a field, picks a list option, moves a slider or sets a
   checkbox to on or off · `key` (`"cmd+s"`) · `menu` (`"File > Export…"`, Mac) · `scroll`
   (`direction`, `amount`) · `wait` (`text`, `gone`, `seconds`) · `open` (an app, file or URL) ·
-  `window` (`focus`, `minimize`, `maximize`, `restore`, `close`).
+  `window` (`focus`, `minimize`, `maximize`, `restore`) · `read` (`on`, `text`, `amount`) brings a
+  control's full text or the matching lines · `keep` (`on`, `text`: a name) stores a value for
+  `{name}` in later texts · `expect` (`on`, `text`, `gone`) stops unless it is so · `close` (the
+  window, or `on` a tab; `text`: `save`, `all` or `keep`).
+- **Across windows:** a step with `"app"` goes on there:
+  `[{"do":"keep","on":"Total","text":"sum"},{"app":"Mail","do":"type","on":"Body","text":"{sum}"}]`.
+- **Put away what you opened.** The reply ends with it. When the job is done, `close` with `all`,
+  or with `keep` if the person should have it. What is `not sure whose` stays open.
+- `… 57: 380 more rows` is a folded part; `"find":57` shows it. `No reaction yet` means look again.
+- `read`, `keep` and `expect` refuse fields that may take a password: on Windows every text field,
+  on a Mac with a machand older than 0.1.2 as well.
 - **`on`** is a control's number from the view, its exact name, or `[x,y]` in the last picture.
   A number stays the same while the control exists.
 - **Send known steps together.** They stop at the first failure, and the reply says what was not
@@ -278,7 +288,7 @@ mcpc @cu tools-call computer '{"host":"laptop","app":"TextEdit","actions":[{"do"
   look before you repeat a step.
 - `"picture":true` adds an image. With mcpc, save it with `--json … | jq -r '.content[] |
   select(.type=="image").data' | base64 -d > window.jpg`. mcpc exits 2 when the tool fails.
-- **Finder on a Mac:** select a file, `key` return, `type` the new name, `key` return. For a new
+- **Finder on a Mac:** `set` on a file gives it another name; the ending has to stay. For a new
   folder: `menu` File > New Folder, `type`, `key` return. Here `type` replaces the selected name.
 - Open and save panels on a Mac take `type` and `click`. Keys such as escape do not reach them.
 - `window` with `focus` interrupts the person; use it only when a background step is refused.

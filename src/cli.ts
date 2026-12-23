@@ -3531,6 +3531,12 @@ async function dispatch(command: string | undefined, rest0: string[], cfg: Fleet
       return await new Promise<number>(() => {});   // serves until idle
     }
 
+    case "__computer-tidy": {
+      const { tidyRecord } = await import("./computer-hosts.ts");
+      if (rest[0]) await tidyRecord(rest[0], async () => cfg);
+      return 0;
+    }
+
     case "__proxy-connect":
       // ssh's ProxyCommand child. stdout IS the tunnel — nothing may be printed
       // to it, ever. Diagnostics go to stderr and the exit code names the leg.

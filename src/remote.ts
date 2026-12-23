@@ -606,7 +606,7 @@ export async function runRemoteWinTransport(cfg: FleetConfig, sel: string, nonce
     const kill = () => { if (proc.exitCode === null) proc.kill("SIGKILL"); };
     process.on("SIGTERM", kill);
     process.on("SIGINT", kill);
-    let force: ReturnType<typeof setTimeout> | undefined;
+    let force: ReturnType<typeof setTimeout> | undefined, orphan: ReturnType<typeof setInterval> | undefined;
     try {
       // Subscribe before submitting any work, in case the controller dies
       // while the bootstrap is still being written to SSH.
@@ -614,6 +614,8 @@ export async function runRemoteWinTransport(cfg: FleetConfig, sel: string, nonce
         if (proc.exitCode !== null) return;
         if (process.ppid !== parent) { kill(); return; }
         try { proc.stdin.end(); } catch {}
+        // A killed controller's pipe can close a moment before its children get another parent.
+        orphan = setInterval(() => { if (process.ppid !== parent) kill(); }, 50);
         force = setTimeout(kill, 4000); // Some Windows login shells never deliver EOF.
       });
       proc.stdin.write(stdin);
@@ -621,6 +623,7 @@ export async function runRemoteWinTransport(cfg: FleetConfig, sel: string, nonce
       return await proc.exited;
     } finally {
       kill();
+      clearInterval(orphan);
       clearTimeout(force);
       process.off("SIGTERM", kill);
       process.off("SIGINT", kill);

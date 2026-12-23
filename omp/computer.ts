@@ -11,11 +11,13 @@ interface Omp {
   // omp's own zod: a schema from another copy is not recognized.
   zod: typeof import("zod").z;
   registerTool(tool: Record<string, unknown>): void;
+  on(event: "session_shutdown", handler: () => Promise<void>): void;
 }
 
 export default function computer(omp: Omp) {
   const z = omp.zod;
   const run = computerService(loadConfig);
+  omp.on("session_shutdown", () => run.end());
   omp.registerTool({
     name: "computer",
     label: "Computer",
@@ -28,6 +30,7 @@ export default function computer(omp: Omp) {
       actions: z.array(z.object({
         do: z.enum(ACTIONS),
         on: z.union([z.number(), z.string(), z.array(z.number())]).optional().describe("The control: its number, its exact name, or [x,y] in the last picture."),
+        app: z.union([z.number(), z.string()]).optional().describe("Go on in this window."),
         text: z.string().optional(),
         enter: z.boolean().optional(),
         gone: z.boolean().optional(),
@@ -35,7 +38,7 @@ export default function computer(omp: Omp) {
         direction: z.enum(["up", "down", "left", "right"]).optional(),
         amount: z.number().optional(),
       })).optional().describe("Steps to do in order. Stops at the first one that fails."),
-      find: z.string().optional().describe("Show only the controls that contain this text."),
+      find: z.union([z.number(), z.string()]).optional().describe("Show only the controls that contain this text, or what a number holds."),
       picture: z.boolean().optional().describe("Also return a picture of the window."),
     }),
     async execute(_id: string, params: ComputerRequest & { host?: string }) {

@@ -1,0 +1,45 @@
+[s16a8c7ba:0] Window "Calculator"
+  [s16a8c7ba:1] Pane
+    [s16a8c7ba:2] Image
+    [s16a8c7ba:3] Text "Running History"
+    [s16a8c7ba:4] Text "Memory"
+    [s16a8c7ba:5] Text "Result" = "0 " [set_value]
+    [s16a8c7ba:6] Text "0"
+    [s16a8c7ba:7] Button "Memory clear" [invoke]
+    [s16a8c7ba:8] Button "Backspace" [invoke]
+    [s16a8c7ba:9] Button "7" [invoke]
+    [s16a8c7ba:10] Button "4" [invoke]
+    [s16a8c7ba:11] Button "1" [invoke]
+    [s16a8c7ba:12] Button "0" [invoke]
+    [s16a8c7ba:13] Button "Memory recall" [invoke]
+    [s16a8c7ba:14] Button "Clear entry" [invoke]
+    [s16a8c7ba:15] Button "8" [invoke]
+    [s16a8c7ba:16] Button "5" [invoke]
+    [s16a8c7ba:17] Button "2" [invoke]
+    [s16a8c7ba:18] Button "Memory store" [invoke]
+    [s16a8c7ba:19] Button "Clear" [invoke]
+    [s16a8c7ba:20] Button "9" [invoke]
+    [s16a8c7ba:21] Button "6" [invoke]
+    [s16a8c7ba:22] Button "3" [invoke]
+    [s16a8c7ba:23] Button "Decimal separator" [invoke]
+    [s16a8c7ba:24] Button "Memory add" [invoke]
+    [s16a8c7ba:25] Button "Negate" [invoke]
+    [s16a8c7ba:26] Button "Divide" [invoke]
+    [s16a8c7ba:27] Button "Multiply" [invoke]
+    [s16a8c7ba:28] Button "Subtract" [invoke]
+    [s16a8c7ba:29] Button "Add" [invoke]
+    [s16a8c7ba:30] Button "Memory subtract" [invoke]
+    [s16a8c7ba:31] Button "Square root" [invoke]
+    [s16a8c7ba:32] Button "Percentage" [invoke]
+    [s16a8c7ba:33] Button "Reciprocal" [invoke]
+    [s16a8c7ba:34] Button "Equals" [invoke]
+  [s16a8c7ba:35] TitleBar = "Calculator" [set_value]
+    [s16a8c7ba:36] MenuBar "System"
+      [s16a8c7ba:37] MenuItem "System" [expand_collapse]
+    [s16a8c7ba:38] Button "Minimize" [invoke]
+    [s16a8c7ba:39] Button "Maximize" [invoke]
+    [s16a8c7ba:40] Button "Close" [invoke]
+  [s16a8c7ba:41] MenuBar "Application"
+    [s16a8c7ba:42] MenuItem "View" [expand_collapse]
+    [s16a8c7ba:43] MenuItem "Edit" [expand_collapse]
+    [s16a8c7ba:44] MenuItem "Help" [expand_collapse]

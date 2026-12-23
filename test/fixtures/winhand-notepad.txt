@@ -1,0 +1,27 @@
+[s7d6aa2f2:0] Window "Untitled - Notepad"
+  [s7d6aa2f2:1] Document "Text Editor" [set_value]
+    [s7d6aa2f2:2] ScrollBar "Vertical" [range_value]
+      [s7d6aa2f2:3] Button "Line up" [invoke]
+      [s7d6aa2f2:4] Button "Line down" [invoke]
+    [s7d6aa2f2:5] ScrollBar "Horizontal" [range_value]
+      [s7d6aa2f2:6] Button "Column left" [invoke]
+      [s7d6aa2f2:7] Button "Column right" [invoke]
+    [s7d6aa2f2:8] Thumb
+  [s7d6aa2f2:9] StatusBar "Status Bar"
+    [s7d6aa2f2:10] Text
+    [s7d6aa2f2:11] Text "  Ln 1, Col 1"
+    [s7d6aa2f2:12] Text " 100%"
+    [s7d6aa2f2:13] Text " Windows (CRLF)"
+    [s7d6aa2f2:14] Text " UTF-8"
+  [s7d6aa2f2:15] TitleBar = "Untitled - Notepad" [set_value]
+    [s7d6aa2f2:16] MenuBar "System"
+      [s7d6aa2f2:17] MenuItem "System" [expand_collapse]
+    [s7d6aa2f2:18] Button "Minimize" [invoke]
+    [s7d6aa2f2:19] Button "Maximize" [invoke]
+    [s7d6aa2f2:20] Button "Close" [invoke]
+  [s7d6aa2f2:21] MenuBar "Application"
+    [s7d6aa2f2:22] MenuItem "File" [expand_collapse]
+    [s7d6aa2f2:23] MenuItem "Edit" [expand_collapse]
+    [s7d6aa2f2:24] MenuItem "Format" [expand_collapse]
+    [s7d6aa2f2:25] MenuItem "View" [expand_collapse]
+    [s7d6aa2f2:26] MenuItem "Help" [expand_collapse]
