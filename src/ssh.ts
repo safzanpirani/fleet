@@ -83,12 +83,26 @@ export function sshEnv(): Record<string, string | undefined> {
  *  route first, then the host key identity, then the control socket that
  *  belongs to that route. */
 export function connOpts(host: Host): string[] {
-  return [...proxyOpts(host), ...hostKeyOpts(host), ...muxOpts(host)];
+  const mux = muxOpts(host);
+  return [...proxyOpts(host), ...hostKeyOpts(host), ...mux, ...(mux.includes("ServerAliveInterval=5") ? [] : lanKeepalive(host))];
 }
 
 /** A one-shot connection that reuses no master and creates none. */
 export function freshConnOpts(host: Host): string[] {
-  return [...proxyOpts(host), ...hostKeyOpts(host), ...NO_MUX_OPTS];
+  return [...proxyOpts(host), ...hostKeyOpts(host), ...NO_MUX_OPTS, ...lanKeepalive(host)];
+}
+
+/** ConnectTimeout ends at the ssh banner. A LAN route that dies during the key
+ *  exchange only fails when keepalives are on, and only a failure moves the
+ *  call to the Tailscale twin. */
+function lanKeepalive(host: Host): string[] {
+  return tailscaleTwin(host) ? ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"] : [];
+}
+
+/** Seconds ssh may spend connecting: at most 5 on a LAN host that has a
+ *  Tailscale twin to fall back to, else `seconds`. */
+export function connectTimeoutS(host: Host, seconds: number): number {
+  return tailscaleTwin(host) ? Math.min(5, seconds) : seconds;
 }
 
 export interface ExecResult {
@@ -308,7 +322,7 @@ export async function resolveWinBin(host: Host, timeoutMs = WIN_SSH_STARTUP_MS, 
     const deadline = performance.now() + timeoutMs;
     const connection = fresh ? [...freshConnOpts(host), "-o", "ClearAllForwardings=yes"] : connOpts(host);
     const proc = Bun.spawn(["ssh", ...connection, "-o", "BatchMode=yes",
-      "-o", `ConnectTimeout=${Math.max(1, Math.ceil(timeoutMs / 1000))}`, host.ssh,
+      "-o", `ConnectTimeout=${connectTimeoutS(host, Math.max(1, Math.ceil(timeoutMs / 1000)))}`, host.ssh,
       "powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", b64utf16le(inner)],
       { stdout: "pipe", stderr: "ignore", env: sshEnv() });
     const out = drain(proc.stdout);
@@ -415,13 +429,21 @@ export async function exec(
   shell: Shell = "auto",
   opts: ExecOptions = {},
 ): Promise<ExecResult> {
-  const first = await execOnce(host, command, shell, opts);
+  return overRoutes(host, (route) => execOnce(route, command, shell, opts));
+}
+
+/** Run `attempt` on `host`, and once more on its Tailscale twin when the first
+ *  try never reached the machine (`notStarted`). A try that started is final. */
+async function overRoutes(host: Host, attempt: (route: Host) => Promise<ExecResult>): Promise<ExecResult> {
+  const first = await attempt(host);
   if (!first.notStarted) return first;
   const twin = tailscaleTwin(host);
   if (!twin) return first;
-  const why = first.stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? `exit ${first.code}`;
-  const second = await execOnce(twin, command, shell, opts);
-  const note = `fleet: ${host.name}: LAN route failed (${why}); ran on ${twin.name} over Tailscale`;
+  const why = NO_ROUTE.exec(first.stderr)?.[0].trim()
+    ?? first.stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? `exit ${first.code}`;
+  const second = await attempt(twin);
+  const note = `fleet: ${host.name}: LAN route failed (${why}); `
+    + (second.notStarted ? `${twin.name} over Tailscale failed too` : `ran on ${twin.name} over Tailscale`);
   return { ...second, host: host.name, stderr: [note, second.stderr].filter(Boolean).join("\n") };
 }
 
@@ -438,7 +460,10 @@ export function tailscaleTwin(host: Host): Host | undefined {
 }
 
 /** ssh's own messages for a connection that never reached a shell. */
-const NO_ROUTE = /^(?:ssh: connect to host .*|ssh: Could not resolve hostname .*|kex_exchange_identification: .*|Connection timed out during banner exchange|Connection closed by .* port \d+|ssh_dispatch_run_fatal: Connection to .*: Operation timed out)\r?$/m;
+const NO_ROUTE = /^(?:ssh: connect to host .*|ssh: Could not resolve hostname .*|kex_exchange_identification: .*|Connection timed out during banner exchange|Connection closed by .* port \d+|Connection to .* port \d+ timed out|ssh_dispatch_run_fatal: Connection to .*: Operation timed out)\r?$/m;
+
+/** Whether ssh's stderr says the connection never reached a shell. */
+export const neverConnected = (stderr: string) => NO_ROUTE.test(stderr);
 
 async function execOnce(
   host: Host,
@@ -487,7 +512,7 @@ async function execOnce(
   if (remainingMs <= 0)
     return { host: host.name, ok: false, code: 124, stdout: "", timedOut: true, notStarted: true, stderr: timeoutReason };
   const { args, stdin } = buildArgs(host, script, resolved, winBin, undefined, opts.fresh, opts.wslRoot,
-    windows ? Math.max(1, Math.ceil(remainingMs / 1000)) : undefined);
+    connectTimeoutS(host, windows ? Math.max(1, Math.ceil(remainingMs / 1000)) : 15));
 
   const proc = Bun.spawn(args, {
     stdin: stdin ?? "ignore",
@@ -549,7 +574,7 @@ async function execOnce(
   const err = host.os === "windows" ? stripClixml(stderr.trimEnd()) : stderr.trimEnd();
   // No start marker, no marker status, no output: the shell never ran.
   const notStarted = !started && typeof done.code !== "number" && stdout === ""
-    && (startLine !== undefined || (exited === 255 && NO_ROUTE.test(err)))
+    && (startLine !== undefined || (exited === 255 && neverConnected(err)))
     && (stoppedBy === "timeout" ? startupOnly : exited === 255)
     ? { notStarted: true as const } : {};
   if (stoppedBy === "timeout") {
@@ -705,14 +730,16 @@ async function runCopier(host: Host, argv: string[], progress?: boolean): Promis
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  return { host: host.name, ok: code === 0, code, stdout: stdout.trimEnd(), stderr: stderr.trimEnd() };
+  // ssh only prints these before the copy starts, so another route cannot copy twice.
+  return { host: host.name, ok: code === 0, code, stdout: stdout.trimEnd(), stderr: stderr.trimEnd(),
+    ...(code !== 0 && neverConnected(stderr) ? { notStarted: true as const } : {}) };
 }
 
 /** `operands` come after `--`, so a source named `-S./payload` is a file, never
  *  an scp or rsync option. */
 function runScp(host: Host, flags: string[], operands: string[], progress?: boolean): Promise<ExecResult> {
   return runCopier(host,
-    ["scp", ...connOpts(host), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ...flags, "--", ...operands], progress);
+    ["scp", ...connOpts(host), "-o", "BatchMode=yes", "-o", `ConnectTimeout=${connectTimeoutS(host, 15)}`, ...flags, "--", ...operands], progress);
 }
 
 /** A local copier operand that cannot read as an option or a `host:path`.
@@ -755,7 +782,7 @@ async function runRsync(host: Host, operands: string[], recursive: boolean, prog
   const dir = mkdtempSync(join(tmpdir(), "fleet-rsync-"));
   const wrapper = join(dir, "ssh");
   const quote = (a: string) => `'${a.replaceAll("'", `'\\''`)}'`;
-  writeFileSync(wrapper, `#!/bin/sh\nexec ssh ${[...connOpts(host), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"].map(quote).join(" ")} "$@"\n`, { mode: 0o700 });
+  writeFileSync(wrapper, `#!/bin/sh\nexec ssh ${[...connOpts(host), "-o", "BatchMode=yes", "-o", `ConnectTimeout=${connectTimeoutS(host, 15)}`].map(quote).join(" ")} "$@"\n`, { mode: 0o700 });
   try {
     return await runCopier(host, ["rsync", "-t", "--partial", ...(recursive ? ["-r"] : []),
       ...(localRsyncFlavor() === "gnu" ? ["-s"] : []),
@@ -805,8 +832,9 @@ export async function scp(
       locals.map((l) => dtPush(host, l, joinRemote(remote, l)))));
   }
   const sources = locals.map((l) => localOperand(l));
-  if (opts.resume) return runRsync(host, [...sources, `${host.ssh}:${rsyncRemotePath(remote, localRsyncFlavor())}`], recursive, opts.progress);
-  return runScp(host, recursive ? ["-r"] : [], [...sources, `${host.ssh}:${scpRemotePath(host, remote)}`], opts.progress);
+  return overRoutes(host, (route) => opts.resume
+    ? runRsync(route, [...sources, `${route.ssh}:${rsyncRemotePath(remote, localRsyncFlavor())}`], recursive, opts.progress)
+    : runScp(route, recursive ? ["-r"] : [], [...sources, `${route.ssh}:${scpRemotePath(route, remote)}`], opts.progress));
 }
 
 /** scp host:remote → local (pull). Mirror of `scp`, for retrieving file(s)/dir(s)
@@ -825,8 +853,9 @@ export async function scpPull(
       remotes.map((r) => dtPull(host, r, joinRemote(local, r)))));
   }
   const dest = localOperand(local);
-  if (opts.resume) return runRsync(host, [...remotes.map((r) => `${host.ssh}:${rsyncRemotePath(r, localRsyncFlavor())}`), dest], recursive, opts.progress);
-  return runScp(host, recursive ? ["-r"] : [], [...remotes.map((r) => `${host.ssh}:${scpRemotePath(host, r)}`), dest], opts.progress);
+  return overRoutes(host, (route) => opts.resume
+    ? runRsync(route, [...remotes.map((r) => `${route.ssh}:${rsyncRemotePath(r, localRsyncFlavor())}`), dest], recursive, opts.progress)
+    : runScp(route, recursive ? ["-r"] : [], [...remotes.map((r) => `${route.ssh}:${scpRemotePath(route, r)}`), dest], opts.progress));
 }
 
 /** `dir` + the basename of `src` — how scp names each file when the destination

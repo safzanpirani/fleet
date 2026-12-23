@@ -1686,7 +1686,7 @@ export interface Diagnosis {
   identity: string[];        // ways a probe could reach another OS on the same address
 }
 /** Map a verbose-ssh failure log to a human reason + actionable hints. */
-function classifySsh(stderr: string): { reason: string; hints: string[] } {
+export function classifySsh(stderr: string, host?: Host): { reason: string; hints: string[] } {
   const has = (re: RegExp) => re.test(stderr);
   if (has(/Could not resolve hostname|Name or service not known|nodename nor servname/i))
     return { reason: "hostname does not resolve", hints: [
@@ -1701,8 +1701,13 @@ function classifySsh(stderr: string): { reason: string; hints: string[] } {
     return { reason: "connected, but authentication failed", hints: [
       "your key isn't authorized on the host (authorized_keys / administrators_authorized_keys)",
       "confirm the right IdentityFile for this host in ~/.ssh/config"] };
-  if (has(/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i))
+  if (has(/REMOTE HOST IDENTIFICATION HAS CHANGED/i))
     return { reason: "host-key mismatch", hints: ["the host key changed — clear the stale ~/.ssh/known_hosts entry"] };
+  // ssh says "failed" for a missing key too; only a different key gets the banner above.
+  if (has(/Host key verification failed/i))
+    return { reason: "host key not known", hints: [host?.hostKeyAlias
+      ? `known_hosts has no key for the alias ${host.hostKeyAlias} — fleet hostkey ${host.name} shows the key the host presents, --pin stores it`
+      : `known_hosts has no key for this host — run ssh ${host?.ssh ?? "<host>"} once, check the fingerprint and accept it`] };
   return { reason: "ssh failed for an unrecognised reason", hints: ["see the raw ssh -vv output with --verbose"] };
 }
 // ── host identity (boots that share an address) ──────────────────────────────
@@ -1891,7 +1896,7 @@ export async function diagnose(cfg: FleetConfig, sel: string): Promise<Diagnosis
     proxy: resolvedProxy?.name, proxyCommand: proxyCommandFor(host), proxyCheck, identity,
   };
   if (probe.ok) return base;
-  const { reason, hints } = classifySsh(probe.stderr);
+  const { reason, hints } = classifySsh(probe.stderr, host);
   // Attribution first: a dead proxy is not a dead host, and saying otherwise
   // sends you power-cycling a machine that was never contacted.
   if (proxyCheck && !proxyCheck.reachable)
