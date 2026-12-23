@@ -278,6 +278,9 @@ mcpc @cu tools-call computer '{"host":"laptop","app":"TextEdit","actions":[{"do"
   look before you repeat a step.
 - `"picture":true` adds an image. With mcpc, save it with `--json … | jq -r '.content[] |
   select(.type=="image").data' | base64 -d > window.jpg`. mcpc exits 2 when the tool fails.
+- **Finder on a Mac:** select a file, `key` return, `type` the new name, `key` return. For a new
+  folder: `menu` File > New Folder, `type`, `key` return. Here `type` replaces the selected name.
+- Open and save panels on a Mac take `type` and `click`. Keys such as escape do not reach them.
 - `window` with `focus` interrupts the person; use it only when a background step is refused.
   Do not answer system permission or password prompts unless the user asked for it.
 - winhand hosts also have `fleet cu <host> daemon status|install|restart|remove` and the verbs
